@@ -1,0 +1,31 @@
+[project]
+name = "collab-editor"
+version = "0.1.0"
+description = "Real-time collaborative text editor built on a from-scratch sequence CRDT (RGA)"
+requires-python = ">=3.14,<3.15"
+
+# Every version is pinned EXACT (==), never a range. uv.lock additionally pins the
+# full transitive graph with artifact hashes, so a fresh clone resolves to a
+# byte-identical environment and the benchmark reproduces.
+dependencies = [
+    "fastapi==0.141.1",
+    "uvicorn[standard]==0.52.4",
+    "websockets==17.0.1",
+    "psycopg[binary]==3.3.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.1.1",
+]
+
+[tool.uv]
+# This is an application, not a distributable library: no build backend needed.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# `package = false` above means the project is never installed into the venv, so
+# the repo root is not on sys.path and `import server` fails during collection.
+# pytest's own pythonpath setting puts it back without adding a dependency.
+pythonpath = ["."]

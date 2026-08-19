@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>collab-editor</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #16181d;
+        --bg: #ffffff;
+        --muted: #5c6370;
+        --line: #e3e6ea;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #e6e8ec;
+          --bg: #0f1115;
+          --muted: #949cab;
+          --line: #262b33;
+        }
+      }
+      body {
+        margin: 0;
+        padding: 3rem 1.5rem;
+        background: var(--bg);
+        color: var(--fg);
+        font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, sans-serif;
+      }
+      main {
+        max-width: 46rem;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 1.35rem;
+        margin: 0 0 0.25rem;
+      }
+      p {
+        color: var(--muted);
+        margin: 0 0 2rem;
+      }
+      #status {
+        display: inline-block;
+        padding: 0.5rem 0.85rem;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.85rem;
+      }
+      #status[data-state="ok"] {
+        border-color: #2f9e5f;
+      }
+      #status[data-state="degraded"],
+      #status[data-state="down"] {
+        border-color: #c2492f;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>collab-editor</h1>
+      <p>Real-time collaborative editing on a from-scratch sequence CRDT.</p>
+      <div id="status" data-state="pending">checking…</div>
+    </main>
+    <script type="module" src="./dist/main.js"></script>
+  </body>
+</html>

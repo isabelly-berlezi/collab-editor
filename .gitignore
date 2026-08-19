@@ -1,0 +1,17 @@
+# Python environment — generated, never committed. uv.lock is the source of truth.
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets. The repo is PUBLIC: no credential may ever enter history.
+.env
+*.pem
+*.key
+
+# Client build artifacts — generated from client/src by tsc.
+client/node_modules/
+client/dist/
+
+# OS noise
+.DS_Store

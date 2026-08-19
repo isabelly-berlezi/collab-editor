@@ -1,0 +1,45 @@
+"""Runtime configuration.
+
+Every setting is read from the environment. Nothing is defaulted to a real host,
+user, or password, and no connection string is ever written into the source tree
+— the repo is public, so a committed credential would be permanent in history.
+"""
+
+from __future__ import annotations
+
+import os
+
+
+class ConfigError(RuntimeError):
+    """Raised when required configuration is absent or unusable."""
+
+
+def database_url() -> str:
+    """Return the Postgres connection string from the environment.
+
+    Raises ConfigError with actionable instructions rather than falling back to a
+    guessed default: a silent fallback to the wrong database is far worse than a
+    loud failure at startup.
+    """
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if not url:
+        raise ConfigError(
+            "DATABASE_URL is not set.\n"
+            "  cp .env.example .env  # then fill it in\n"
+            "  set -a && source .env && set +a"
+        )
+    return url
+
+
+def port() -> int:
+    """Return the port to bind, defaulting to 8000."""
+    raw = os.environ.get("PORT", "").strip()
+    if not raw:
+        return 8000
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"PORT must be an integer, got {raw!r}") from exc
+    if not (1 <= value <= 65535):
+        raise ConfigError(f"PORT must be in 1..65535, got {value}")
+    return value
