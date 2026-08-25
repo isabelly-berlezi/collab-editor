@@ -1,0 +1,36 @@
+# Keep the build context minimal and, above all, keep secrets out of the image.
+#
+# .env is the load-bearing line here: it holds a real DATABASE_URL locally, and
+# a Docker build context is uploaded wholesale to the remote builder. Excluding
+# it here is what keeps the credential off the build host and out of every
+# image layer.
+.env
+*.pem
+*.key
+
+# Python environment and caches - rebuilt inside the image from uv.lock.
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+
+# Client build inputs that the image rebuilds itself.
+client/node_modules/
+client/dist/
+
+# Tests and their artifacts. The runtime image runs no tests; the suite stays
+# on the development machine and in CI.
+tests/
+test-artifacts/
+
+# Version control and docs.
+.git/
+.gitignore
+README.md
+
+# Deployment config itself - read by flyctl, never needed inside the image.
+fly.toml
+
+# OS noise
+.DS_Store

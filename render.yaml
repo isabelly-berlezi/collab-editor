@@ -1,0 +1,49 @@
+# Render Blueprint for the collab-editor checkpoint demo.
+#
+# One free web service, built from the Dockerfile in this repo. Scope is
+# deployment only: no multi-node, no pub/sub, no persistence.
+
+services:
+  - name: crdt-editor
+    type: web
+    runtime: docker
+    plan: free
+
+    # Frankfurt is Render's closest region to Dublin, where the author and the
+    # intended readers are. The demo is judged on how immediately text appears
+    # in the second tab, so the round trip matters.
+    region: frankfurt
+
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+
+    # ---------------------------------------------------------------------
+    # MUST NOT be /health.
+    #
+    # Render treats a health check as passing only on a 2xx or 3xx within five
+    # seconds. This app's /health opens a Postgres connection, and no
+    # DATABASE_URL is set here on purpose, so it answers 503 "misconfigured"
+    # by design. Pointing the check at it would fail every single deploy for a
+    # reason that has nothing to do with whether the editor works.
+    #
+    # "/" serves the editor's index.html from the static mount, which is
+    # exactly the thing that has to be up for the demo to mean anything.
+    # ---------------------------------------------------------------------
+    healthCheckPath: /
+
+    # ---------------------------------------------------------------------
+    # ONE INSTANCE. A correctness constraint, not a cost one.
+    #
+    # Document state lives in the server process (server/hub.py), because
+    # cross-node fan-out is task 10 and persistence is task 9, and neither is
+    # built. Two instances would each hold their own copy of every document,
+    # so two people opening the same URL could land on different instances and
+    # never see each other's typing. The demo would fail in precisely the way
+    # the CV entry claims it does not, and it would fail intermittently.
+    #
+    # The free plan is single-instance anyway, so this is belt and braces: do
+    # NOT add numInstances or scaling here until that pub/sub work lands.
+    # This is also why the CV may not yet say "distributed systems".
+    # ---------------------------------------------------------------------
+
+    autoDeployTrigger: commit
