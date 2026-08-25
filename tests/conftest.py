@@ -1,0 +1,104 @@
+"""Shared fixtures: a built client and a real server, once per session.
+
+Both are session-scoped because both are expensive and neither carries state
+between tests. Document ids are unique per test instead, which is what keeps the
+tests independent while the server is shared.
+"""
+
+from __future__ import annotations
+
+import socket
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+import uvicorn
+
+from server.app import app
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLIENT_DIR = REPO_ROOT / "client"
+
+
+@pytest.fixture(scope="session")
+def built_client() -> Path:
+    """Compile the TypeScript client, installing its toolchain if needed.
+
+    The suite builds rather than assuming a build, because `client/dist` is
+    generated and gitignored. Task 15's gate is an interviewer cloning fresh and
+    running the tests, and a suite that silently tests a stale or absent bundle
+    would pass for them while proving nothing.
+    """
+    if not (CLIENT_DIR / "node_modules").is_dir():
+        subprocess.run(
+            ["npm", "ci", "--no-audit", "--no-fund"],
+            cwd=CLIENT_DIR,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    result = subprocess.run(
+        ["npm", "run", "build"], cwd=CLIENT_DIR, capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        pytest.fail(f"client build failed:\n{result.stdout}\n{result.stderr}")
+
+    bundle = CLIENT_DIR / "dist" / "main.js"
+    if not bundle.is_file():
+        pytest.fail(f"client build produced no {bundle}")
+    return CLIENT_DIR / "dist"
+
+
+@pytest.fixture(scope="session")
+def server_address(built_client: Path) -> Iterator[str]:
+    """Run the app under uvicorn in a background thread; yield host:port.
+
+    The listening socket is bound here and handed to uvicorn rather than letting
+    uvicorn pick a port. Asking the OS for a free port and then binding it in
+    another thread leaves a window for something else to take it, and a suite
+    that fails once a fortnight on a port race is worse than no suite.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 15
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("uvicorn did not start within 15s")
+        time.sleep(0.01)
+
+    yield f"127.0.0.1:{port}"
+
+    server.should_exit = True
+    thread.join(timeout=15)
+
+
+@pytest.fixture(scope="session")
+def server_url(server_address: str) -> str:
+    """The websocket base, e.g. ws://127.0.0.1:54321"""
+    return f"ws://{server_address}"
+
+
+@pytest.fixture(scope="session")
+def http_url(server_address: str) -> str:
+    """The HTTP base, e.g. http://127.0.0.1:54321"""
+    return f"http://{server_address}"
+
+
+@pytest.fixture
+def doc(request: pytest.FixtureRequest) -> str:
+    """A document id unique to each test.
+
+    The hub is process-global and outlives a single test, so sharing a document
+    id would let one test's operations leak into another's assertions.
+    """
+    return f"doc-{request.node.name}"

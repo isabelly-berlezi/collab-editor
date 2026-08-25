@@ -22,160 +22,13 @@ not hypothetical; it is the finding recorded at task 3.
 from __future__ import annotations
 
 import asyncio
-import socket
-import threading
-import time
-from collections.abc import Callable, Iterator
 
 import pytest
-import uvicorn
-from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from helpers import RECV_TIMEOUT, Client, join, raw_socket, run_async, server_state, wait_until
 from server import wire
-from server.app import HUB, app
-from server.crdt import RGA
-
-RECV_TIMEOUT = 5.0
-
-
-# ----------------------------------------------------------------------
-# A real server, on a real port, for the duration of the module
-# ----------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def server_url() -> Iterator[str]:
-    """Run the app under uvicorn in a background thread.
-
-    The listening socket is bound *here* and handed to uvicorn, rather than
-    letting uvicorn pick a port. Asking the OS for a free port and then binding
-    it in another thread leaves a window where something else can take it, and a
-    test suite that fails once a fortnight on a port race is worse than no test.
-    """
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("127.0.0.1", 0))
-    port = listener.getsockname()[1]
-
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 15
-    while not server.started:
-        if time.monotonic() > deadline:
-            raise RuntimeError("uvicorn did not start within 15s")
-        time.sleep(0.01)
-
-    yield f"ws://127.0.0.1:{port}"
-
-    server.should_exit = True
-    thread.join(timeout=15)
-
-
-@pytest.fixture
-def doc(request: pytest.FixtureRequest) -> str:
-    """A document id unique to each test.
-
-    The hub is process-global and outlives a single test, so sharing a document
-    id would let one test's operations leak into another's assertions.
-    """
-    return f"doc-{request.node.name}"
-
-
-# ----------------------------------------------------------------------
-# A scripted participant
-# ----------------------------------------------------------------------
-
-
-class Client:
-    """One participant: a replica of the document plus a socket to the server.
-
-    Mirrors what the browser client does at task 5 -- apply locally first so
-    typing is instant, then send. The local application is what makes an
-    operation genuinely concurrent with another client's: it is created against
-    this replica's view, without waiting to hear what anyone else did.
-    """
-
-    def __init__(self, url: str, doc: str, replica: str) -> None:
-        self.url = url
-        self.doc = doc
-        self.replica = replica
-        self.rga = RGA(replica)
-        self.seq = 0
-        self.ws: object = None
-
-    async def connect(self) -> wire.Welcome:
-        """Open a socket and catch up from this client's cursor."""
-        self.ws = await connect(f"{self.url}/ws/{self.doc}")
-        await self.ws.send(wire.encode_hello(self.doc, self.replica, since=self.seq))
-        frame = wire.decode_server_frame(await self._recv())
-        assert isinstance(frame, wire.Welcome), frame
-        for seq, op in frame.ops:
-            self.rga.apply(op)
-            self.seq = seq
-        return frame
-
-    async def type(self, index: int, text: str) -> None:
-        for op in self.rga.insert_text(index, text):
-            await self.ws.send(wire.encode_submit_op(self.doc, op))
-
-    async def erase(self, index: int, count: int = 1) -> None:
-        for op in self.rga.delete_range(index, count):
-            await self.ws.send(wire.encode_submit_op(self.doc, op))
-
-    async def send_raw(self, payload: str | bytes) -> None:
-        await self.ws.send(payload)
-
-    async def pump(self, count: int) -> list[wire.OpBroadcast]:
-        """Receive exactly `count` operation broadcasts and apply each."""
-        received: list[wire.OpBroadcast] = []
-        for _ in range(count):
-            frame = wire.decode_server_frame(await self._recv())
-            assert isinstance(frame, wire.OpBroadcast), frame
-            self.rga.apply(frame.op)
-            self.seq = frame.seq
-            received.append(frame)
-        return received
-
-    async def next_frame(self) -> wire.ServerFrame:
-        return wire.decode_server_frame(await self._recv())
-
-    async def _recv(self) -> str:
-        # Every read is bounded. An unbounded `recv` on a transport bug hangs the
-        # suite instead of failing it.
-        return await asyncio.wait_for(self.ws.recv(), RECV_TIMEOUT)
-
-    async def close(self) -> None:
-        if self.ws is not None:
-            await self.ws.close()
-
-
-async def join(url: str, doc: str, replica: str) -> Client:
-    client = Client(url, doc, replica)
-    await client.connect()
-    return client
-
-
-async def raw_socket(url: str, doc: str):
-    """A connection with no handshake performed, for protocol-violation tests."""
-    return await connect(f"{url}/ws/{doc}")
-
-
-async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
-    """Poll a condition owned by the server's event loop, which is another thread."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met within timeout")
-        await asyncio.sleep(0.01)
-
-
-def server_state(doc: str) -> list[tuple[object, str, bool]]:
-    """The authoritative replica's structure, for a three-way comparison."""
-    return HUB.room(doc).doc.replica.state()
-
+from server.app import HUB
 
 # ----------------------------------------------------------------------
 # The headline: two clients, one document, convergent state
@@ -215,7 +68,7 @@ def test_two_clients_converge_on_concurrent_edits(server_url: str, doc: str) -> 
         await alice.close()
         await bob.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_deletes_propagate_and_converge(server_url: str, doc: str) -> None:
@@ -250,7 +103,7 @@ def test_deletes_propagate_and_converge(server_url: str, doc: str) -> None:
         await alice.close()
         await bob.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_three_clients_converge(server_url: str, doc: str) -> None:
@@ -273,7 +126,7 @@ def test_three_clients_converge(server_url: str, doc: str) -> None:
         for client in clients:
             await client.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 # ----------------------------------------------------------------------
@@ -299,7 +152,7 @@ def test_the_sender_receives_its_own_operation(server_url: str, doc: str) -> Non
         assert alice.seq == 2
         await alice.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_a_late_joiner_receives_the_history_and_converges(server_url: str, doc: str) -> None:
@@ -324,7 +177,7 @@ def test_a_late_joiner_receives_the_history_and_converges(server_url: str, doc: 
         await alice.close()
         await bob.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_a_reconnecting_client_catches_up_from_its_cursor(server_url: str, doc: str) -> None:
@@ -361,7 +214,7 @@ def test_a_reconnecting_client_catches_up_from_its_cursor(server_url: str, doc: 
         await alice.close()
         await carol.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_a_resubmitted_operation_is_not_logged_twice(server_url: str, doc: str) -> None:
@@ -392,7 +245,7 @@ def test_a_resubmitted_operation_is_not_logged_twice(server_url: str, doc: str) 
 
         await alice.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 # ----------------------------------------------------------------------
@@ -427,7 +280,7 @@ def test_a_duplicate_replica_id_is_refused(server_url: str, doc: str) -> None:
         assert alice.rga.text() == "a"
         await alice.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_a_replica_id_is_released_on_disconnect(server_url: str, doc: str) -> None:
@@ -443,7 +296,7 @@ def test_a_replica_id_is_released_on_disconnect(server_url: str, doc: str) -> No
         assert "alice" in HUB.room(doc).members
         await returning.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 @pytest.mark.parametrize(
@@ -474,7 +327,7 @@ def test_a_bad_handshake_is_refused_by_name(
         with pytest.raises(ConnectionClosed):
             await asyncio.wait_for(ws.recv(), RECV_TIMEOUT)
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_an_operation_before_hello_is_refused(server_url: str, doc: str) -> None:
@@ -491,7 +344,7 @@ def test_an_operation_before_hello_is_refused(server_url: str, doc: str) -> None
         # And nothing reached the document.
         assert HUB.room(doc).doc.seq == 0
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_a_hello_naming_another_document_is_refused(server_url: str, doc: str) -> None:
@@ -508,7 +361,7 @@ def test_a_hello_naming_another_document_is_refused(server_url: str, doc: str) -
         assert isinstance(frame, wire.ErrorFrame)
         assert frame.code == "doc_mismatch"
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_a_malformed_frame_after_the_handshake_keeps_the_connection(
@@ -538,7 +391,7 @@ def test_a_malformed_frame_after_the_handshake_keeps_the_connection(
 
         await alice.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_a_second_hello_is_refused_without_dropping_the_connection(
@@ -556,7 +409,7 @@ def test_a_second_hello_is_refused_without_dropping_the_connection(
         assert alice.rga.text() == "z"
         await alice.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)
 
 
 def test_documents_are_isolated_from_each_other(server_url: str, doc: str) -> None:
@@ -580,4 +433,4 @@ def test_documents_are_isolated_from_each_other(server_url: str, doc: str) -> No
         await alice.close()
         await bob.close()
 
-    asyncio.run(scenario())
+    run_async(scenario)

@@ -1,0 +1,149 @@
+"""A scripted participant, shared by the transport and editor suites.
+
+Extracted so the browser tests can put a *real* second peer on a document
+without a test hook in production code. The editor test needs a remote insert to
+arrive while a caret sits in the page; this is what sends it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from collections.abc import Callable, Coroutine
+from typing import Any, TypeVar
+
+from websockets.asyncio.client import connect
+
+from server import wire
+from server.app import HUB
+from server.crdt import RGA
+
+RECV_TIMEOUT = 5.0
+
+T = TypeVar("T")
+
+
+def run_async(factory: Callable[[], Coroutine[Any, Any, T]], timeout: float = 30.0) -> T:
+    """Run a coroutine from a synchronous test, whatever else the session has run.
+
+    Every async test body in this suite goes through here rather than calling
+    `asyncio.run` directly, and the reason is a genuinely nasty order-dependent
+    failure.
+
+    pytest-playwright's sync API is a facade over its async one: it drives an
+    asyncio loop in the calling thread via greenlets, and its `playwright` and
+    `browser` fixtures are session-scoped, so that loop stays alive in the main
+    thread for the REST OF THE SESSION. Any later test calling `asyncio.run` then
+    dies with "cannot be called from a running event loop".
+
+    The transport suite passed alone and failed in the full run for exactly this
+    reason, which is the worst shape a test failure can take: it looks like
+    flakiness and it is really test ordering. Handing the coroutine to a fresh
+    thread gives it a thread with no loop of its own and makes every suite immune
+    to what ran before it.
+    """
+    box: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            box["value"] = asyncio.run(factory())
+        except BaseException as exc:  # re-raised on the calling thread below
+            box["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        raise AssertionError(f"async helper did not finish within {timeout}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+class Client:
+    """One participant: a replica of the document plus a socket to the server.
+
+    Mirrors what the browser client does: apply locally first so typing is
+    instant, then send. The local application is what makes an operation
+    genuinely concurrent with another client's, since it is created against this
+    replica's view without waiting to hear what anyone else did.
+    """
+
+    def __init__(self, url: str, doc: str, replica: str) -> None:
+        self.url = url
+        self.doc = doc
+        self.replica = replica
+        self.rga = RGA(replica)
+        self.seq = 0
+        self.ws: object = None
+
+    async def connect(self) -> wire.Welcome:
+        """Open a socket and catch up from this client's cursor."""
+        self.ws = await connect(f"{self.url}/ws/{self.doc}")
+        await self.ws.send(wire.encode_hello(self.doc, self.replica, since=self.seq))
+        frame = wire.decode_server_frame(await self._recv())
+        assert isinstance(frame, wire.Welcome), frame
+        for seq, op in frame.ops:
+            self.rga.apply(op)
+            self.seq = seq
+        return frame
+
+    async def type(self, index: int, text: str) -> None:
+        for op in self.rga.insert_text(index, text):
+            await self.ws.send(wire.encode_submit_op(self.doc, op))
+
+    async def erase(self, index: int, count: int = 1) -> None:
+        for op in self.rga.delete_range(index, count):
+            await self.ws.send(wire.encode_submit_op(self.doc, op))
+
+    async def send_raw(self, payload: str | bytes) -> None:
+        await self.ws.send(payload)
+
+    async def pump(self, count: int) -> list[wire.OpBroadcast]:
+        """Receive exactly `count` operation broadcasts and apply each."""
+        received: list[wire.OpBroadcast] = []
+        for _ in range(count):
+            frame = wire.decode_server_frame(await self._recv())
+            assert isinstance(frame, wire.OpBroadcast), frame
+            self.rga.apply(frame.op)
+            self.seq = frame.seq
+            received.append(frame)
+        return received
+
+    async def next_frame(self) -> wire.ServerFrame:
+        return wire.decode_server_frame(await self._recv())
+
+    async def _recv(self) -> str:
+        # Every read is bounded. An unbounded `recv` on a transport bug hangs the
+        # suite instead of failing it.
+        return await asyncio.wait_for(self.ws.recv(), RECV_TIMEOUT)
+
+    async def close(self) -> None:
+        if self.ws is not None:
+            await self.ws.close()
+
+
+async def join(url: str, doc: str, replica: str) -> Client:
+    client = Client(url, doc, replica)
+    await client.connect()
+    return client
+
+
+async def raw_socket(url: str, doc: str):
+    """A connection with no handshake performed, for protocol-violation tests."""
+    return await connect(f"{url}/ws/{doc}")
+
+
+async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
+    """Poll a condition owned by the server's event loop, which is another thread."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met within timeout")
+        await asyncio.sleep(0.01)
+
+
+def server_state(doc: str) -> list[tuple[object, str, bool]]:
+    """The authoritative replica's structure, for a three-way comparison."""
+    return HUB.room(doc).doc.replica.state()
