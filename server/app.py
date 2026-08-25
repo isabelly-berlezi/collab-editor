@@ -1,8 +1,13 @@
-"""FastAPI application.
+"""FastAPI application: the HTTP surface and the WebSocket transport.
 
-Task 1 scaffold: the process starts, serves the client, and reports whether its
-dependencies are actually reachable. The CRDT (task 2), the WebSocket transport
-(task 4) and persistence (task 9) land on top of this.
+The transport is thin by design. It owns sockets, the handshake, and the
+translation between frames and objects; it owns no placement logic and no
+convergence rules. Those live in `crdt.py` (pure logic) and `hub.py` (documents
+and rooms), neither of which knows a socket exists.
+
+That separation is what makes the interesting parts testable without a network,
+and it is what task 10 relies on: adding a second server node means giving `Hub`
+another kind of member to broadcast to, not rewriting this file.
 """
 
 from __future__ import annotations
@@ -10,15 +15,35 @@ from __future__ import annotations
 from pathlib import Path
 
 import psycopg
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import ConfigError, database_url
+from .hub import Hub, ReplicaTaken
+from .wire import (
+    Hello,
+    SubmitOp,
+    WireError,
+    decode_client_frame,
+    encode_error,
+    encode_op_broadcast,
+    encode_welcome,
+)
 
 app = FastAPI(title="collab-editor", version="0.1.0")
 
 CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
+
+# One hub per process. Task 10 gives each node its own and joins them over a
+# pub/sub; nothing here assumes it is the only one.
+HUB = Hub()
+
+# RFC 6455 close codes. 1002 is a protocol violation -- the frame was not
+# something this server can speak. 1008 is a policy violation -- the frame was
+# well formed and refused anyway.
+CLOSE_PROTOCOL_ERROR = 1002
+CLOSE_POLICY_VIOLATION = 1008
 
 
 @app.get("/health")
@@ -53,6 +78,144 @@ def health() -> JSONResponse:
     )
 
 
-# Serve the editor client. Mounted last so it cannot shadow an API route.
+@app.websocket("/ws/{doc_id}")
+async def document_socket(websocket: WebSocket, doc_id: str) -> None:
+    """One client's connection to one document.
+
+    The shape is: handshake once, then loop on operations.
+
+    Errors are handled at two different severities, and the split is deliberate.
+    A bad *handshake* is fatal -- the connection never became meaningful, so it
+    is refused and closed. A bad frame *after* the handshake is reported and the
+    connection survives: the operation was rejected before it reached the CRDT,
+    so no state is at risk, and dropping a user's live editing session over one
+    malformed message would turn a client-side bug into data loss. Task 11 adds
+    the rate limiting that stops a hostile client from exploiting that patience.
+    """
+    await websocket.accept()
+    room = HUB.room(doc_id)
+    replica: str | None = None
+
+    try:
+        # ---- handshake -------------------------------------------------
+        try:
+            frame = decode_client_frame(await _receive_text(websocket))
+        except WireError as exc:
+            await _refuse(websocket, exc.code, exc.detail, CLOSE_PROTOCOL_ERROR)
+            return
+
+        if not isinstance(frame, Hello):
+            await _refuse(
+                websocket,
+                "expected_hello",
+                "the first frame on a connection must be 'hello'",
+                CLOSE_PROTOCOL_ERROR,
+            )
+            return
+        if frame.doc != doc_id:
+            await _refuse(
+                websocket,
+                "doc_mismatch",
+                f"connected to {doc_id!r} but hello names {frame.doc!r}",
+                CLOSE_PROTOCOL_ERROR,
+            )
+            return
+
+        try:
+            room.join(frame.replica, websocket)
+        except ReplicaTaken:
+            await _refuse(
+                websocket,
+                "replica_taken",
+                f"replica id {frame.replica!r} is already connected to this document",
+                CLOSE_POLICY_VIOLATION,
+            )
+            return
+        replica = frame.replica
+
+        # Catch-up before anything else, so the client's first broadcast cannot
+        # arrive ahead of the history it depends on. The CRDT would buffer an
+        # early operation rather than lose it, but keeping the stream ordered
+        # means a client can trust `seq` to be gap-free from the first frame.
+        history = room.doc.since(frame.since)
+        await websocket.send_text(
+            encode_welcome(
+                doc=doc_id,
+                replica=replica,
+                seq=room.doc.seq,
+                ops=[(entry.seq, entry.op) for entry in history],
+            )
+        )
+
+        # ---- steady state ----------------------------------------------
+        while True:
+            try:
+                frame = decode_client_frame(await _receive_text(websocket))
+            except WireError as exc:
+                await websocket.send_text(encode_error(exc.code, exc.detail))
+                continue
+
+            if isinstance(frame, Hello):
+                await websocket.send_text(
+                    encode_error("already_joined", "'hello' may only be sent once")
+                )
+                continue
+            if not isinstance(frame, SubmitOp):  # pragma: no cover - exhaustive
+                await websocket.send_text(
+                    encode_error("unknown_type", "unhandled frame type")
+                )
+                continue
+            if frame.doc != doc_id:
+                await websocket.send_text(
+                    encode_error(
+                        "doc_mismatch",
+                        f"connected to {doc_id!r} but the operation names {frame.doc!r}",
+                    )
+                )
+                continue
+
+            entry = room.doc.admit(frame.op)
+            if entry is None:
+                # Already in the log. A retry after a dropped acknowledgement
+                # looks exactly like this, and it is not an error.
+                continue
+            await room.broadcast(encode_op_broadcast(doc_id, entry.seq, entry.op))
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if replica is not None:
+            room.leave(replica, websocket)
+
+
+async def _receive_text(websocket: WebSocket) -> str:
+    """Read one text frame, treating a binary frame as a protocol error.
+
+    Starlette's `receive_text` raises `KeyError` on a binary frame, which reads
+    as a server bug rather than as the client mistake it is. Going through
+    `receive` turns it into a `WireError` the caller already knows how to report.
+    """
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000))
+    text = message.get("text")
+    if text is None:
+        raise WireError("binary_unsupported", "frames must be UTF-8 text, not binary")
+    return text
+
+
+async def _refuse(websocket: WebSocket, code: str, detail: str, close_code: int) -> None:
+    """Tell the client why, then close.
+
+    The error frame goes first: closing without one leaves the client with a
+    numeric close code and no way to tell a version mismatch it should surface
+    to the user from a duplicate replica id it should retry with a fresh one.
+    """
+    await websocket.send_text(encode_error(code, detail))
+    await websocket.close(code=close_code, reason=code)
+
+
+# Serve the editor client. Mounted last so it cannot shadow an API route --
+# including /ws/{doc_id}, which a mount at "/" would otherwise swallow.
 if CLIENT_DIR.is_dir():
     app.mount("/", StaticFiles(directory=CLIENT_DIR, html=True), name="client")
