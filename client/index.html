@@ -11,6 +11,7 @@
         --bg: #ffffff;
         --muted: #5c6370;
         --line: #e3e6ea;
+        --field: #fbfbfc;
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -18,6 +19,7 @@
           --bg: #0f1115;
           --muted: #949cab;
           --line: #262b33;
+          --field: #14171d;
         }
       }
       body {
@@ -35,32 +37,76 @@
         font-size: 1.35rem;
         margin: 0 0 0.25rem;
       }
-      p {
+      p.lede {
         color: var(--muted);
-        margin: 0 0 2rem;
+        margin: 0 0 1.5rem;
       }
-      #status {
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        align-items: center;
+        margin-bottom: 0.75rem;
+      }
+      #status,
+      .chip {
         display: inline-block;
-        padding: 0.5rem 0.85rem;
+        padding: 0.4rem 0.7rem;
         border: 1px solid var(--line);
         border-radius: 6px;
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.85rem;
+        font-size: 0.8rem;
+        color: var(--muted);
       }
-      #status[data-state="ok"] {
+      #status[data-state="live"] {
         border-color: #2f9e5f;
+        color: var(--fg);
       }
-      #status[data-state="degraded"],
-      #status[data-state="down"] {
+      #status[data-state="offline"],
+      #status[data-state="refused"] {
         border-color: #c2492f;
+        color: var(--fg);
+      }
+      #editor {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 22rem;
+        padding: 1rem 1.1rem;
+        background: var(--field);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        font: 15px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+        resize: vertical;
+      }
+      #editor:focus {
+        outline: 2px solid #3b7dd8;
+        outline-offset: 1px;
       }
     </style>
   </head>
   <body>
     <main>
       <h1>collab-editor</h1>
-      <p>Real-time collaborative editing on a from-scratch sequence CRDT.</p>
-      <div id="status" data-state="pending">checking…</div>
+      <p class="lede">
+        Real-time collaborative editing on a from-scratch sequence CRDT. Open this
+        page in a second browser profile to edit the same document together.
+      </p>
+
+      <div class="bar">
+        <span id="status" data-state="connecting">connecting…</span>
+        <span class="chip">document: <span id="doc-label">demo</span></span>
+      </div>
+
+      <textarea
+        id="editor"
+        spellcheck="false"
+        autocomplete="off"
+        autocapitalize="off"
+        autocorrect="off"
+        aria-label="Collaborative document"
+      ></textarea>
     </main>
     <script type="module" src="./dist/main.js"></script>
   </body>
