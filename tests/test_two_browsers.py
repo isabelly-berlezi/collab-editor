@@ -1,0 +1,281 @@
+"""THE CHECKPOINT: two real browsers, one document, convergent text.
+
+This is the line at which the project is demonstrable. Everything before it
+builds toward two people editing one document and seeing the same thing;
+everything after it is upside.
+
+Contexts, not tabs
+------------------
+Every participant here is a separate `BrowserContext`, which is an isolated
+profile inside one Chromium process: its own cookies, its own `localStorage`,
+its own identity. Two *tabs* would share a profile, resolve to the same stored
+replica id, and be refused by the server with `replica_taken` -- correctly, since
+two connections minting identifiers under one replica id would collide and lose a
+keystroke silently. A context is the closest honest simulation of a second person
+on a second machine, and it is also the only shape that survives task 11, where
+each client needs its own authorisation and two tabs physically cannot hold
+different cookies.
+
+Simultaneous, not alternating
+-----------------------------
+The word in the plan is "simultaneously" and it is load-bearing. Playwright's
+sync API is sequential, so driving one page and then the other means the first
+client's operations have already reached the second before it types. That is turn
+taking. It converges trivially and proves nothing, because it never produces two
+operations built against replicas that disagree -- the only case a CRDT exists
+for.
+
+So both pages are armed with an edit scheduled at a shared wall-clock deadline
+and fire together, each against a replica that has not yet seen the other's work.
+See `type_simultaneously` in `page_helpers.py`.
+
+What "correct" means here
+-------------------------
+Identical is not sufficient: two clients that both lost the same characters are
+identical and wrong. So each test also asserts the text against the server's
+authoritative replica, and that every character both authors typed survives,
+exactly once.
+"""
+
+from __future__ import annotations
+
+import random
+from collections import Counter
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import Browser, BrowserContext, Page
+
+from page_helpers import (
+    await_converged,
+    await_server_seq,
+    await_value,
+    open_document,
+    server_text,
+    set_value,
+    status_text,
+    type_simultaneously,
+    value,
+)
+
+pytestmark = pytest.mark.usefixtures("built_client")
+
+ARTIFACTS = Path(__file__).resolve().parent.parent / "test-artifacts"
+
+
+@pytest.fixture
+def two_contexts(browser: Browser) -> Iterator[tuple[BrowserContext, BrowserContext]]:
+    """Two isolated profiles: two different people, one browser process."""
+    alice = browser.new_context(viewport={"width": 900, "height": 620})
+    bob = browser.new_context(viewport={"width": 900, "height": 620})
+    yield alice, bob
+    alice.close()
+    bob.close()
+
+
+def replica_of(page: Page, doc: str) -> str:
+    return page.evaluate(
+        "doc => window.localStorage.getItem(`collab-editor:replica:${doc}`)", doc
+    )
+
+
+# ----------------------------------------------------------------------
+# The checkpoint
+# ----------------------------------------------------------------------
+
+
+def test_two_browsers_typing_simultaneously_converge(
+    two_contexts: tuple[BrowserContext, BrowserContext], http_url: str, doc: str
+) -> None:
+    """The plan's task-6 verification, and the point of the whole project.
+
+    Both clients insert into the MIDDLE of the same document at the SAME index at
+    the SAME moment. That is maximum contention: every one of the six operations
+    anchors to a character the other client is simultaneously inserting after, so
+    placement is decided purely by the total order on identifiers with no
+    coordination between them.
+    """
+    alice_ctx, bob_ctx = two_contexts
+    alice, bob = alice_ctx.new_page(), bob_ctx.new_page()
+    open_document(alice, http_url, doc)
+    open_document(bob, http_url, doc)
+
+    # Two genuinely different participants, not two views of one.
+    assert replica_of(alice, doc) != replica_of(bob, doc)
+
+    # Seed the document from one side and let it reach the other.
+    set_value(alice, "SEED")
+    await_value(bob, "SEED")
+
+    # Now both edit at index 2 at the same instant, neither having seen the other.
+    type_simultaneously([(alice, 2, "aaa"), (bob, 2, "bbb")])
+
+    await_server_seq(doc, 4 + 3 + 3)
+    converged = await_converged([alice, bob], doc)
+
+    # Identical...
+    assert value(alice) == value(bob)
+    # ...and correct: identical-but-wrong is the failure this guards against.
+    assert converged == server_text(doc)
+    assert len(converged) == 10
+    assert sorted(converged) == sorted("SEEDaaabbb")
+    assert converged.startswith("SE") and converged.endswith("ED")
+    # Neither author's run was split or interleaved with itself.
+    assert "aaa" in converged and "bbb" in converged
+
+
+def test_both_directions_of_editing_converge(
+    two_contexts: tuple[BrowserContext, BrowserContext], http_url: str, doc: str
+) -> None:
+    """Several concurrent rounds, so agreement cannot be a single lucky ordering.
+
+    The invariant across rounds is that nothing is lost and nothing duplicated,
+    NOT that each round's run stays contiguous. Later rounds pick random
+    positions, so round 3 can legitimately land inside round 1's run, exactly as
+    a user clicking into the middle of a word would. Asserting contiguity here
+    would be asserting something the design does not promise, and this test did
+    exactly that until the final text came back as 'A40AB301B42A23B045BA32A167B189':
+    every character present, correct, and none of the runs whole.
+
+    Contiguity IS a real property for a single concurrent burst, where each
+    character anchors to the one before it and a peer inserting at the same
+    position cannot split the run. That is asserted in the checkpoint test above,
+    where it holds.
+    """
+    alice_ctx, bob_ctx = two_contexts
+    alice, bob = alice_ctx.new_page(), bob_ctx.new_page()
+    open_document(alice, http_url, doc)
+    open_document(bob, http_url, doc)
+
+    set_value(alice, "0123456789")
+    await_value(bob, "0123456789")
+    expected_ops = 10
+
+    rng = random.Random(20260825)
+    for round_number in range(5):
+        length = len(server_text(doc))
+        a_at = rng.randint(0, length)
+        b_at = rng.randint(0, length)
+        a_text = f"A{round_number}"
+        b_text = f"B{round_number}"
+        type_simultaneously([(alice, a_at, a_text), (bob, b_at, b_text)])
+        expected_ops += len(a_text) + len(b_text)
+        await_server_seq(doc, expected_ops)
+        await_converged([alice, bob], doc)
+
+    final = await_converged([alice, bob], doc)
+    assert final == server_text(doc)
+    assert len(final) == expected_ops
+
+    # Nothing lost, nothing duplicated: compare the multiset of characters
+    # against everything both authors actually typed.
+    expected = Counter("0123456789")
+    for round_number in range(5):
+        expected.update(f"A{round_number}")
+        expected.update(f"B{round_number}")
+    assert Counter(final) == expected
+
+
+def test_concurrent_delete_and_insert_converge(
+    two_contexts: tuple[BrowserContext, BrowserContext], http_url: str, doc: str
+) -> None:
+    """One client removes text while the other adds, neither having seen the other.
+
+    The tombstone count is asserted on both pages, because identical text can
+    still hide different structure. It is the only structural signal the page
+    exposes without adding a test hook to production code, and it is a real one:
+    two replicas holding different element lists would report different counts.
+    """
+    alice_ctx, bob_ctx = two_contexts
+    alice, bob = alice_ctx.new_page(), bob_ctx.new_page()
+    open_document(alice, http_url, doc)
+    open_document(bob, http_url, doc)
+
+    set_value(alice, "hello world")
+    await_value(bob, "hello world")
+
+    # Simultaneously: alice deletes "hello ", bob appends "!!".
+    deadline_edits = [(bob, 11, "!!")]
+    type_simultaneously(deadline_edits, lead_ms=400)
+    # Alice's delete is a separate local edit issued in the same window.
+    alice.eval_on_selector(
+        "#editor",
+        "el => { el.value = el.value.slice(6); el.dispatchEvent(new Event('input', {bubbles: true})); }",
+    )
+
+    await_server_seq(doc, 11 + 2 + 6)
+    converged = await_converged([alice, bob], doc)
+
+    assert converged == server_text(doc) == "world!!"
+    assert value(alice) == value(bob)
+    # Both pages agree on what it cost, not just on what it shows.
+    assert "6 tombstones" in status_text(alice)
+    assert "6 tombstones" in status_text(bob)
+
+
+def test_a_third_browser_joining_late_sees_the_same_document(
+    two_contexts: tuple[BrowserContext, BrowserContext],
+    browser: Browser,
+    http_url: str,
+    doc: str,
+) -> None:
+    """Two agreeing can agree by luck; a third arriving cold makes it a property."""
+    alice_ctx, bob_ctx = two_contexts
+    alice, bob = alice_ctx.new_page(), bob_ctx.new_page()
+    open_document(alice, http_url, doc)
+    open_document(bob, http_url, doc)
+
+    set_value(alice, "SEED")
+    await_value(bob, "SEED")
+    type_simultaneously([(alice, 0, "xx"), (bob, 4, "yy")])
+    await_server_seq(doc, 4 + 2 + 2)
+    converged = await_converged([alice, bob], doc)
+
+    carol_ctx = browser.new_context()
+    try:
+        carol = carol_ctx.new_page()
+        open_document(carol, http_url, doc)
+        await_value(carol, converged)
+        assert value(carol) == converged == server_text(doc)
+    finally:
+        carol_ctx.close()
+
+
+# ----------------------------------------------------------------------
+# The artifact
+# ----------------------------------------------------------------------
+
+
+def test_capture_a_screenshot_of_both_windows(
+    two_contexts: tuple[BrowserContext, BrowserContext], http_url: str, doc: str
+) -> None:
+    """The plan asks for a screenshot of both windows. This is that artifact.
+
+    Kept as a test rather than a script so it cannot rot: it converges the same
+    way the checkpoint does and fails if the picture would have been of a broken
+    editor.
+    """
+    alice_ctx, bob_ctx = two_contexts
+    alice, bob = alice_ctx.new_page(), bob_ctx.new_page()
+    open_document(alice, http_url, doc)
+    open_document(bob, http_url, doc)
+
+    set_value(alice, "Two browsers, one document.\n")
+    await_value(bob, "Two browsers, one document.\n")
+    type_simultaneously(
+        [
+            (alice, 28, "Alice types here at the same moment as Bob. "),
+            (bob, 28, "Bob types here at the same moment as Alice. "),
+        ]
+    )
+    await_server_seq(doc, 28 + 44 + 44)
+    converged = await_converged([alice, bob], doc)
+    assert value(alice) == value(bob) == server_text(doc)
+
+    ARTIFACTS.mkdir(exist_ok=True)
+    alice.screenshot(path=str(ARTIFACTS / "two-browsers-alice.png"))
+    bob.screenshot(path=str(ARTIFACTS / "two-browsers-bob.png"))
+    assert (ARTIFACTS / "two-browsers-alice.png").is_file()
+    assert (ARTIFACTS / "two-browsers-bob.png").is_file()
+    assert len(converged) == 28 + 44 + 44

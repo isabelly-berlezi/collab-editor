@@ -15,3 +15,6 @@ client/dist/
 
 # OS noise
 .DS_Store
+
+# Screenshots produced by the browser suite.
+test-artifacts/
