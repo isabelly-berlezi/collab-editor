@@ -19,63 +19,17 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from helpers import join, run_async
+from page_helpers import (
+    await_value,
+    caret,
+    open_document,
+    place_caret,
+    set_value,
+    text_before_caret,
+    value,
+)
 
 pytestmark = pytest.mark.usefixtures("built_client")
-
-# ----------------------------------------------------------------------
-# Helpers
-# ----------------------------------------------------------------------
-
-
-def open_document(page: Page, http_url: str, doc: str) -> None:
-    """Load the editor and wait until it is actually synced, not merely painted."""
-    page.goto(f"{http_url}/?doc={doc}")
-    expect(page.locator("#status")).to_have_attribute("data-state", "live", timeout=10_000)
-
-
-def set_value(page: Page, text: str) -> None:
-    """Type by setting the value, which fires one input event the editor diffs."""
-    page.fill("#editor", text)
-
-
-def value(page: Page) -> str:
-    return page.eval_on_selector("#editor", "el => el.value")
-
-
-def caret(page: Page) -> int:
-    """The caret as the DOM reports it: a UTF-16 offset."""
-    return page.eval_on_selector("#editor", "el => el.selectionStart")
-
-
-def text_before_caret(page: Page) -> str:
-    """The text left of the caret, slicing in the units the caret is actually in.
-
-    Worth its own function, because the obvious `value(page)[:caret(page)]` is
-    wrong and wrong in a way that reads as correct. A DOM offset counts UTF-16
-    units; a Python slice counts code points. They agree until an emoji appears
-    anywhere earlier in the line, and then the assertion quietly measures the
-    wrong thing.
-
-    That is the same confusion the caret code under test exists to handle, which
-    is a fair warning about how easily it is reintroduced: this helper was
-    written after the naive slice failed a test whose subject had behaved
-    perfectly.
-    """
-    offset = caret(page)
-    return value(page).encode("utf-16-le")[: offset * 2].decode("utf-16-le")
-
-
-def place_caret(page: Page, offset: int) -> None:
-    page.eval_on_selector("#editor", f"el => {{ el.focus(); el.setSelectionRange({offset}, {offset}); }}")
-
-
-def await_value(page: Page, expected: str) -> None:
-    page.wait_for_function(
-        "expected => document.getElementById('editor').value === expected",
-        arg=expected,
-        timeout=10_000,
-    )
-
 
 def remote_insert(server_url: str, doc: str, index: int, text: str, replica: str = "peer") -> None:
     """A different person inserts `text` at a visible index and disconnects."""
