@@ -4,6 +4,25 @@
 # deployment only: no multi-node, no pub/sub, no persistence.
 
 services:
+  # Must match the service's name in the Render dashboard EXACTLY. Render
+  # matches Blueprint services by name, so a mismatch risks a sync creating a
+  # second service rather than updating this one, which would also eat into the
+  # 750 free instance hours a month.
+  #
+  # The public URL does NOT follow this name:
+  #
+  #     https://crdt-editor-ivor.onrender.com
+  #
+  # Render assigns the onrender.com subdomain at CREATION time and it cannot be
+  # changed afterwards. Renaming a service changes its display name ONLY, which
+  # was confirmed by measurement: after a rename the new hostname stayed 404 and
+  # the old one kept serving 200, across twelve probes over three minutes.
+  # The -ivor suffix exists because the subdomain 'crdt-editor' was already
+  # taken by someone else when this service was created.
+  #
+  # Getting a different URL would mean destroying and recreating the service.
+  # That was weighed and declined: this one is live, verified and warm, and the
+  # gain is cosmetic. Do not 'fix' the mismatch by renaming; it does nothing.
   - name: crdt-editor
     type: web
     runtime: docker
