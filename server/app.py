@@ -166,6 +166,12 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
                 await websocket.send_text(encode_error(exc.code, exc.detail))
                 continue
 
+            # Any frame at all proves this connection is alive, so refresh the
+            # presence clock before deciding what the frame actually is. A client
+            # that only submits operations is obviously present, and used to
+            # expire out of the list while visibly typing.
+            room.touch_presence(replica, time.monotonic())
+
             if isinstance(frame, Hello):
                 await websocket.send_text(
                     encode_error("already_joined", "'hello' may only be sent once")

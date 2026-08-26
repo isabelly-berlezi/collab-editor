@@ -13,6 +13,8 @@ would be slow and, worse, flaky on a loaded machine.
 
 from __future__ import annotations
 
+import asyncio
+
 from server import wire
 from server.crdt import OpId
 from server.hub import PRESENCE_TTL_SECONDS, Room
@@ -171,6 +173,45 @@ def test_presence_is_not_replayed_to_a_joining_client(server_url: str, doc: str)
         # history the text would not match.
         bob = await join(server_url, doc, "bob")
         assert bob.rga.text() == "hi"
+        await alice.close()
+        await bob.close()
+
+    run_async(scenario)
+
+
+def test_a_client_that_only_submits_operations_stays_present(
+    server_url: str, doc: str
+) -> None:
+    """Someone visibly typing must not expire out of the participant list.
+
+    Before `touch_presence`, only an explicit presence frame refreshed the
+    clock, so a client submitting operations and nothing else vanished mid-edit.
+    The browser client hid this, because it announces its caret on every
+    keystroke; a client that speaks only operations did not.
+
+    The session TTL is 8 seconds (see conftest), so the loop below spans it.
+    """
+
+    async def scenario() -> None:
+        alice = await join(server_url, doc, "alice")
+        bob = await join(server_url, doc, "bob")
+        await bob.next_presence()
+
+        # Alice types, slowly, for longer than the presence window, and never
+        # sends a presence frame.
+        for index in range(5):
+            await alice.type(index, "x")
+            await alice.pump(1)
+            await bob.pump(1)
+            await asyncio.sleep(2.2)
+
+        # Force a sweep and look at who the server thinks is here.
+        await bob.announce_caret(None)
+        frame = await bob.next_presence()
+        assert {p.replica for p in frame.peers} == {"alice", "bob"}, (
+            "a client that was actively typing expired from presence"
+        )
+
         await alice.close()
         await bob.close()
 

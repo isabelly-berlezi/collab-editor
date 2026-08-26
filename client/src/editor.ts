@@ -59,6 +59,48 @@ export type ConnectionState = "connecting" | "live" | "offline" | "refused";
  */
 const PRESENCE_HEARTBEAT_MS = 5000;
 
+/** First reconnect delay. Doubles per failed attempt, up to the cap. */
+const RECONNECT_BASE_MS = 500;
+/**
+ * Longest gap between reconnect attempts.
+ *
+ * Capped rather than unbounded: a client that backs off to minutes looks broken
+ * to the person sitting in front of it, and the server this talks to is one
+ * node, not a fleet that needs protecting from a thundering herd.
+ */
+const RECONNECT_MAX_MS = 10_000;
+
+/**
+ * Treat a silent socket as dead after this long.
+ *
+ * A socket does NOT close when the network underneath it disappears. The
+ * browser keeps it OPEN and every send succeeds into nothing, so without this
+ * the client reports "live" indefinitely, never reconnects, and never re-sends
+ * the operations it is still holding. The status line lies and the document
+ * silently diverges, which is the exact failure this task exists to prevent.
+ *
+ * Verified rather than assumed: with the browser switched offline, the socket
+ * stayed OPEN and the status stayed "live" for as long as it was watched.
+ *
+ * Two missed heartbeats plus margin. Every heartbeat provokes a presence
+ * broadcast in reply, so a healthy connection is never silent for this long.
+ */
+const STALE_AFTER_MS = 12_000;
+
+/**
+ * Stable identity for an operation.
+ *
+ * The kind is part of the key on purpose: a delete names the identifier of the
+ * character it removes, so an insert and the delete that later removes it share
+ * an `OpId` and would otherwise collide in the unconfirmed set, letting a
+ * confirmed insert silently discharge an unsent delete.
+ */
+function opKey(op: Op): string {
+  return op.kind === "insert"
+    ? `i:${op.id.ts}@${op.id.replica}`
+    : `d:${op.target.ts}@${op.target.replica}`;
+}
+
 export interface EditorOptions {
   readonly textarea: HTMLTextAreaElement;
   readonly doc: string;
@@ -145,8 +187,25 @@ export class Editor {
   private socket: WebSocket | null = null;
   private lastText = "";
   private seq = 0;
-  /** Operations created while the socket was down. Task 8 hardens this. */
-  private readonly outbox: Op[] = [];
+  /**
+   * Operations this client has submitted but the server has not echoed back.
+   *
+   * NOT a send queue. An entry stays here until the server broadcasts it back,
+   * which is what makes it a record of what is CONFIRMED rather than of what has
+   * been written to a socket. The previous version drained on send, so an
+   * operation written into a socket that died a moment later was gone from the
+   * queue and absent from the server for good: the local replica had it, the
+   * server never would, and nothing anywhere reported an error. That is the
+   * silent divergence this task exists to prevent.
+   *
+   * Re-sending is safe because the server de-duplicates by identifier, so this
+   * is at-least-once delivery over a channel that tolerates repeats.
+   */
+  private readonly unconfirmed = new Map<string, Op>();
+  /** Consecutive failed connection attempts, for the backoff. */
+  private reconnectAttempts = 0;
+  /** When a frame last arrived, for the dead-socket watchdog. */
+  private lastFrameAt = 0;
   private reconnectTimer: number | null = null;
   private presenceTimer: number | null = null;
   /**
@@ -208,9 +267,13 @@ export class Editor {
     this.socket = socket;
 
     socket.addEventListener("open", () => {
+      // Start the clock here, not at construction: a socket that opens and then
+      // goes silent must be judged from the moment it opened.
+      this.lastFrameAt = Date.now();
       socket.send(encodeHello(this.doc, this.rga.replicaId, this.seq));
     });
     socket.addEventListener("message", (event: MessageEvent<string>) => {
+      this.lastFrameAt = Date.now();
       this.onFrame(event.data);
     });
     socket.addEventListener("close", () => {
@@ -267,6 +330,16 @@ export class Editor {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.presenceTimer = window.setInterval(() => {
+      // One timer, two jobs. Checking staleness here rather than on its own
+      // interval keeps the two in step by construction: the beat that provokes a
+      // reply is the same beat that notices no reply ever came.
+      if (this.socket !== null && Date.now() - this.lastFrameAt > STALE_AFTER_MS) {
+        // Closing triggers the close handler, which reports offline and
+        // schedules a reconnect. Nothing else here needs to know why.
+        this.onStatus("offline", "no response, reconnecting");
+        this.socket.close();
+        return;
+      }
       // Force a send even when the caret has not moved: this is what keeps the
       // entry from expiring, so it must not be suppressed by the no-change check.
       this.announcePresence(true);
@@ -280,20 +353,30 @@ export class Editor {
     }
   }
 
+  /**
+   * Try again later, backing off so a server that is down is not hammered.
+   *
+   * Exponential to the cap, then jittered across the second half of the window.
+   * The jitter matters even for one node: without it every client that dropped
+   * on the same deploy comes back in the same millisecond, and the reconnect
+   * storm looks to the server exactly like the outage it just recovered from.
+   */
   private scheduleReconnect(): void {
-    // Deliberately minimal: a fixed delay, no backoff, no catch-up guarantee.
-    // Task 8 is the real reconnection work, including the thirty second offline
-    // test. This exists so the outbox above is not a promise the client cannot
-    // keep.
     if (this.reconnectTimer !== null) {
       return;
     }
+    const ceiling = Math.min(
+      RECONNECT_BASE_MS * 2 ** this.reconnectAttempts,
+      RECONNECT_MAX_MS,
+    );
+    const delay = ceiling / 2 + Math.random() * (ceiling / 2);
+    this.reconnectAttempts += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.closed) {
         this.connect();
       }
-    }, 1000);
+    }, delay);
   }
 
   // ------------------------------------------------------------------
@@ -313,6 +396,9 @@ export class Editor {
     if (frame.type === "welcome") {
       this.applyRemote(frame.ops.map((entry) => entry.op));
       this.seq = frame.seq;
+      // The connection is good, so the next drop starts its backoff from the
+      // bottom again rather than from wherever this one ended up.
+      this.reconnectAttempts = 0;
       this.flushOutbox();
       this.reportLive();
       this.announcePresence(true);
@@ -359,6 +445,13 @@ export class Editor {
    * it, not where its old index now points.
    */
   private applyRemote(ops: Op[]): void {
+    // Confirmation first, and unconditionally: the server echoes every operation
+    // back to whoever sent it, so seeing one here is the acknowledgement that it
+    // reached the log. Done before the early return because a catch-up that
+    // contains only our own operations is still an acknowledgement of them.
+    for (const op of ops) {
+      this.unconfirmed.delete(opKey(op));
+    }
     if (ops.length === 0) {
       return;
     }
@@ -431,21 +524,29 @@ export class Editor {
   }
 
   private send(op: Op): void {
+    // Recorded BEFORE the write. If the write throws, or the socket dies
+    // between here and the server, the operation is still held for the next
+    // reconnect rather than lost.
+    this.unconfirmed.set(opKey(op), op);
     if (this.socket !== null && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(encodeSubmitOp(this.doc, op));
-    } else {
-      this.outbox.push(op);
     }
+  }
+
+  /** How many of this client's own operations the server has not yet echoed. */
+  get unconfirmedCount(): number {
+    return this.unconfirmed.size;
   }
 
   private flushOutbox(): void {
     if (this.socket === null || this.socket.readyState !== WebSocket.OPEN) {
       return;
     }
-    // The server de-duplicates by identifier, so re-sending something it already
-    // logged is harmless rather than a double insert.
-    while (this.outbox.length > 0) {
-      this.socket.send(encodeSubmitOp(this.doc, this.outbox.shift()!));
+    // Everything still unconfirmed goes again, and STAYS in the map until the
+    // server echoes it. The server de-duplicates by identifier, so a repeat of
+    // something it already logged is discarded rather than applied twice.
+    for (const op of this.unconfirmed.values()) {
+      this.socket.send(encodeSubmitOp(this.doc, op));
     }
   }
 }

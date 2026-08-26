@@ -201,6 +201,26 @@ class Room:
         """
         self._presence[replica] = PresenceEntry(replica=replica, caret=caret, seen=now)
 
+    def touch_presence(self, replica: str, now: float) -> None:
+        """Refresh liveness WITHOUT changing where the caret is.
+
+        Any frame from a connection proves that connection is alive, so a client
+        busy submitting operations must not expire out of the participant list
+        while it is demonstrably working. That was the behaviour before this
+        existed: only an explicit presence frame refreshed the clock, so a client
+        that submits operations and nothing else vanished mid-edit.
+
+        Liveness and position are deliberately separated. Hearing from someone
+        tells you they are there; it does not tell you where their cursor moved,
+        and inventing a position from an operation would be a guess.
+        """
+        entry = self._presence.get(replica)
+        if entry is None:
+            return
+        self._presence[replica] = PresenceEntry(
+            replica=entry.replica, caret=entry.caret, seen=now
+        )
+
     def drop_presence(self, replica: str) -> None:
         """Forget a participant immediately, on a clean disconnect."""
         self._presence.pop(replica, None)

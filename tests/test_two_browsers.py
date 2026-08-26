@@ -357,3 +357,73 @@ def test_presence_survives_a_peer_sitting_idle(
 
     # Bob is still here, because his client kept announcing while idle.
     expect(alice.locator("#peers")).to_have_attribute("data-count", "1", timeout=5_000)
+
+
+# ----------------------------------------------------------------------
+# Task 8: reconnection
+# ----------------------------------------------------------------------
+
+
+def test_text_typed_while_offline_survives_the_reconnect(
+    two_contexts: tuple[BrowserContext, BrowserContext], http_url: str, doc: str
+) -> None:
+    """A client whose network dies must NOTICE, reconnect, and converge.
+
+    WHAT THIS TEST PROVES, confirmed by mutation: the dead-socket watchdog. Set
+    the stale threshold out of reach and this test fails, because the socket
+    never closes on its own. A dropped network does NOT close a WebSocket: the
+    browser keeps it OPEN, every send succeeds into nothing, and without the
+    watchdog the client reports "live" indefinitely and never reconnects.
+    Measured directly while writing this: offline for six seconds, socket open,
+    status "live", and the server received nothing.
+
+    WHAT THIS TEST DOES NOT PROVE, stated because a reader would reasonably
+    assume otherwise: the unconfirmed set. Removing operation tracking entirely
+    still passes here, because Chromium BUFFERS the websocket frames written
+    during the offline window and flushes them once connectivity returns, so
+    nothing is actually lost for the resend logic to recover. Playwright's
+    offline emulation cannot manufacture the loss it looks like it is
+    manufacturing.
+
+    The unconfirmed set is covered where the loss can be made real: the server
+    side of catch-up in `test_reconnect.py`, and its de-duplication of a repeat
+    submission, which is what makes re-sending safe.
+    """
+    alice_ctx, bob_ctx = two_contexts
+    alice, bob = alice_ctx.new_page(), bob_ctx.new_page()
+    open_document(alice, http_url, doc)
+    open_document(bob, http_url, doc)
+
+    set_value(alice, "online ")
+    await_value(bob, "online ")
+
+    # Alice's network dies. The socket does NOT close: the browser keeps it OPEN
+    # and every send succeeds into nothing.
+    alice_ctx.set_offline(True)
+
+    # She types IMMEDIATELY, while the socket is still open and still reports
+    # live. This ordering is the whole test. Typing after the watchdog has closed
+    # the socket exercises the easy path, which even the old code handled, because
+    # `send` could see there was no socket and buffer. The operations that used to
+    # vanish are the ones written into a socket that looked perfectly healthy.
+    set_value(alice, "online offline-work ")
+    assert value(alice) == "online offline-work "
+    assert alice.eval_on_selector("#status", "el => el.dataset.state") == "live", (
+        "the socket should still look healthy at this point, or this test is "
+        "exercising the wrong path"
+    )
+    # Bob cannot have it: nothing actually reached the server.
+    assert "offline-work" not in value(bob)
+
+    # Only now does the watchdog notice the silence.
+    alice.wait_for_function(
+        "() => document.getElementById('status').dataset.state !== 'live'", timeout=25_000
+    )
+
+    # The network comes back.
+    alice_ctx.set_offline(False)
+    expect(alice.locator("#status")).to_have_attribute("data-state", "live", timeout=30_000)
+
+    # Everything Alice typed while away must reach Bob.
+    await_value(bob, "online offline-work ")
+    assert value(alice) == value(bob)
