@@ -335,8 +335,19 @@ class RGA:
         }
 
     @classmethod
-    def from_snapshot(cls, data: dict[str, object]) -> RGA:
+    def from_snapshot(cls, data: dict[str, object], replica_id: str | None = None) -> RGA:
         """Rebuild a replica from `snapshot()`.
+
+        `replica_id` overrides the identity stored in the snapshot, and a client
+        adopting a snapshot MUST pass its own. The identity in the file belongs
+        to whoever wrote it, and taking it on would mean minting identifiers
+        under someone else's name: two replicas would then issue the same
+        identifier for different characters, which is the precise collision the
+        whole design exists to prevent.
+
+        The Lamport clock IS adopted, and that is correct rather than an
+        oversight. A clock must advance past every timestamp the replica has
+        observed, and adopting the state means observing all of it.
 
         The element order is taken as authoritative rather than recomputed. It
         was produced by the same total order this class implements, so sorting it
@@ -353,7 +364,7 @@ class RGA:
         if not isinstance(clock, int) or clock < 0:
             raise ValueError(f"snapshot clock must be a non-negative integer, got {clock!r}")
 
-        rga = cls(replica)
+        rga = cls(replica_id or replica)
         rga._clock = clock
         raw_elements = data.get("elements")
         if not isinstance(raw_elements, list):

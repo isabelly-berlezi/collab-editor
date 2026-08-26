@@ -180,7 +180,7 @@ export function diffText(before: string, after: string): TextDiff {
 export class Editor {
   private readonly textarea: HTMLTextAreaElement;
   private readonly doc: string;
-  private readonly rga: RGA;
+  private rga: RGA;
   private readonly onStatus: (state: ConnectionState, detail: string) => void;
   private readonly onPeers: (peers: readonly Peer[]) => void;
 
@@ -394,6 +394,16 @@ export class Editor {
     }
 
     if (frame.type === "welcome") {
+      if (frame.snapshot !== null) {
+        // The server could not replay us to current state, because compaction
+        // removed the operations that would have done it, so it sent the state
+        // itself. Replace the replica wholesale, keeping OUR identity: adopting
+        // the one inside the snapshot would mint identifiers under the server's
+        // name and collide with it.
+        this.rga = RGA.fromSnapshot(frame.snapshot, this.rga.replicaId);
+        this.lastText = this.rga.text();
+        this.textarea.value = this.lastText;
+      }
       this.applyRemote(frame.ops.map((entry) => entry.op));
       this.seq = frame.seq;
       // The connection is good, so the next drop starts its backoff from the

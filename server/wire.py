@@ -327,6 +327,10 @@ class Welcome:
     replica: str
     seq: int
     ops: list[tuple[int, Op]]
+    # Present only when replaying operations cannot get the client to current
+    # state, which happens once compaction has deleted what a newcomer would
+    # need. Then the state itself is sent instead of the history that built it.
+    snapshot: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,8 +402,15 @@ def decode_server_frame(text: str) -> ServerFrame:
         replica = payload.get("replica")
         if not isinstance(replica, str):
             raise WireError("bad_replica", "welcome.replica must be a string")
+        raw_snapshot = payload.get("snapshot")
+        if raw_snapshot is not None and not isinstance(raw_snapshot, dict):
+            raise WireError("malformed_frame", "welcome.snapshot must be an object")
         return Welcome(
-            doc=_require_doc(payload), replica=replica, seq=_require_seq(payload), ops=ops
+            doc=_require_doc(payload),
+            replica=replica,
+            seq=_require_seq(payload),
+            ops=ops,
+            snapshot=raw_snapshot,
         )
     if kind == "op":
         return OpBroadcast(
@@ -454,7 +465,13 @@ def encode_submit_op(doc: str, op: Op) -> str:
     return _dumps({"v": PROTOCOL_VERSION, "t": "op", "doc": doc, "op": encode_op(op)})
 
 
-def encode_welcome(doc: str, replica: str, seq: int, ops: list[tuple[int, Op]]) -> str:
+def encode_welcome(
+    doc: str,
+    replica: str,
+    seq: int,
+    ops: list[tuple[int, Op]],
+    snapshot: dict | None = None,
+) -> str:
     return _dumps(
         {
             "v": PROTOCOL_VERSION,
@@ -463,6 +480,9 @@ def encode_welcome(doc: str, replica: str, seq: int, ops: list[tuple[int, Op]]) 
             "replica": replica,
             "seq": seq,
             "ops": [{"seq": entry_seq, "op": encode_op(op)} for entry_seq, op in ops],
+            # Omitted entirely when absent rather than sent as null, so an
+            # ordinary welcome stays the same bytes it was before this existed.
+            **({"snapshot": snapshot} if snapshot is not None else {}),
         }
     )
 

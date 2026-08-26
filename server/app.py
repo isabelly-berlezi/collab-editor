@@ -13,6 +13,7 @@ another kind of member to broadcast to, not rewriting this file.
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psycopg
@@ -21,6 +22,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import ConfigError, database_url, presence_ttl
+from .bus import Bus
 from .hub import Hub, ReplicaTaken
 from .store import Store
 from .wire import (
@@ -36,7 +38,24 @@ from .wire import (
     encode_welcome,
 )
 
-app = FastAPI(title="collab-editor", version="0.1.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Subscribe to the change bus for as long as this node is serving.
+
+    Only when there is a database. Without one the node is the only node by
+    definition, there is nothing to subscribe to, and the public demo runs in
+    exactly that mode.
+    """
+    if STORE is not None and BUS is not None:
+        await BUS.start(_on_document_changed)
+    try:
+        yield
+    finally:
+        if BUS is not None:
+            await BUS.stop()
+
+
+app = FastAPI(title="collab-editor", version="0.1.0", lifespan=lifespan)
 
 CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
 
@@ -67,6 +86,25 @@ def _build_store() -> Store | None:
 
 STORE = _build_store()
 HUB = Hub(STORE)
+BUS = Bus(database_url()) if STORE is not None else None
+
+
+async def _on_document_changed(doc_id: str) -> None:
+    """A node somewhere appended to this document. Read it and pass it on.
+
+    Ignores documents this node is not serving. The notification is broadcast to
+    every node, but a node with nobody editing that document has no reason to
+    load it, and doing so would put every document on every node.
+
+    The operations are read from the log rather than taken from the
+    notification, so this is also how a node recovers from a notification it
+    never saw: any later one for the same document pulls the gap along with it.
+    """
+    room = HUB.existing_room(doc_id)
+    if room is None:
+        return
+    for entry in room.doc.catch_up():
+        await room.broadcast(encode_op_broadcast(doc_id, entry.seq, entry.op))
 
 # RFC 6455 close codes. 1002 is a protocol violation -- the frame was not
 # something this server can speak. 1008 is a policy violation -- the frame was
@@ -162,17 +200,26 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
             return
         replica = frame.replica
 
+        # Be current with the SHARED log before answering, not merely with what
+        # this node happens to hold. A node that has not yet seen a peer's
+        # operations would otherwise send a stale document as history, and the
+        # client would believe it, because a welcome frame is authoritative. Which
+        # node a client reaches is arbitrary, so any node answering from a
+        # partial view makes the whole document arbitrary.
+        room.doc.catch_up()
+
         # Catch-up before anything else, so the client's first broadcast cannot
         # arrive ahead of the history it depends on. The CRDT would buffer an
         # early operation rather than lose it, but keeping the stream ordered
         # means a client can trust `seq` to be gap-free from the first frame.
-        history = room.doc.since(frame.since)
+        snapshot, history = room.doc.history_from(frame.since)
         await websocket.send_text(
             encode_welcome(
                 doc=doc_id,
                 replica=replica,
                 seq=room.doc.seq,
                 ops=[(entry.seq, entry.op) for entry in history],
+                snapshot=snapshot,
             )
         )
 

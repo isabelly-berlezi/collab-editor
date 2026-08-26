@@ -304,3 +304,74 @@ def test_a_document_survives_a_full_server_restart(pdoc: str) -> None:
 
     assert after == before, "the document did not survive the restart byte for byte"
     assert "".join(char for _id, char, deleted in after if not deleted) == "survives a restart"
+
+
+# ----------------------------------------------------------------------
+# 4. Compaction must not strand a newcomer
+# ----------------------------------------------------------------------
+
+
+def test_a_new_client_joining_a_compacted_document_gets_all_of_it(
+    server_url: str, store: Store, pdoc: str
+) -> None:
+    """The bug compaction introduced, and the reason welcome can carry state.
+
+    Replay cannot catch up a client that starts before the compaction floor: the
+    operations it would need are deleted, and the survivors anchor to characters
+    it has never heard of. The failure is silent and total. The server holds the
+    document perfectly, sends the few operations it still has, the client buffers
+    every one of them waiting for origins that will never arrive, and both sides
+    believe the exchange succeeded while the client shows an EMPTY document.
+
+    Measured before the fix: 53 characters on the server, 3 operations sent, 0
+    characters at the client.
+    """
+    author = RGA("alice")
+    text = "c" * (SNAPSHOT_EVERY + 3)
+    doc = Document(pdoc, store)
+    for op in author.insert_text(0, text):
+        doc.admit(op)
+
+    # Compaction really did remove the history.
+    loaded = store.load(pdoc)
+    assert loaded.snapshot is not None
+    assert len(loaded.ops) == 3, "the bulk of the log should be gone"
+
+    async def scenario() -> None:
+        newcomer = await join(server_url, pdoc, "newcomer")
+        assert newcomer.rga.text() == text, "the newcomer did not receive the document"
+        assert newcomer.rga.state() == doc.replica.state()
+        # Its OWN identity, not the server's. Adopting the snapshot's replica id
+        # would mint identifiers under the server's name and collide with it.
+        assert newcomer.rga.replica_id == "newcomer"
+        # And it can still edit, with identifiers that do not clash.
+        op = newcomer.rga.insert(0, "!")
+        assert op.id.replica == "newcomer"
+        await newcomer.close()
+
+    run_async(scenario)
+
+
+def test_an_uncompacted_document_still_arrives_as_operations(
+    server_url: str, store: Store, pdoc: str
+) -> None:
+    """The snapshot path is the exception, not the new normal.
+
+    A short document must still be replayed, so the ordinary case keeps its
+    smaller frame and the snapshot stays reserved for when replay cannot work.
+    """
+    author = RGA("alice")
+    doc = Document(pdoc, store)
+    for op in author.insert_text(0, "short"):
+        doc.admit(op)
+
+    async def scenario() -> None:
+        newcomer = await join(server_url, pdoc, "newcomer")
+        assert newcomer.rga.text() == "short"
+        await newcomer.close()
+
+    run_async(scenario)
+
+    snapshot, history = Document(pdoc, store).history_from(0)
+    assert snapshot is None, "a short document should not need a snapshot"
+    assert len(history) == 5

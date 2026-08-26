@@ -112,6 +112,49 @@ export class RGA {
   private readonly waiting = new Map<string, Insert[]>();
   private readonly pendingDeletes = new Set<string>();
 
+  /**
+   * Rebuild a replica from a server snapshot.
+   *
+   * `replicaId` is THIS client's identity and is not taken from the snapshot.
+   * The identity in the snapshot belongs to whoever wrote it, and adopting it
+   * would mean minting identifiers under someone else's name, so two replicas
+   * would issue the same identifier for different characters. That is the exact
+   * collision the identifier design exists to prevent.
+   *
+   * The Lamport clock IS adopted, deliberately: a clock has to advance past
+   * every timestamp the replica has observed, and taking on the state means
+   * observing all of it.
+   *
+   * The element order is trusted rather than recomputed. It was produced by the
+   * same total order this class implements, so re-sorting would be identical
+   * work for an identical answer.
+   */
+  static fromSnapshot(data: Record<string, unknown>, replicaId: string): RGA {
+    if (data["v"] !== 1) {
+      throw new Error(`unsupported snapshot version: ${String(data["v"])}`);
+    }
+    const rga = new RGA(replicaId);
+    const clock = data["clock"];
+    rga.clock = typeof clock === "number" && Number.isInteger(clock) && clock >= 0 ? clock : 0;
+    const raw = data["elements"];
+    if (!Array.isArray(raw)) {
+      throw new Error("snapshot elements must be a list");
+    }
+    for (const entry of raw) {
+      const item = entry as Record<string, unknown>;
+      const [ts, replica] = String(item["id"]).split("@");
+      const element: Element = {
+        id: { ts: Number(ts), replica: replica ?? "" },
+        value: String(item["c"]),
+        deleted: Boolean(item["d"]),
+      };
+      rga.elements.push(element);
+      rga.byId.set(opIdKey(element.id), element);
+      rga.seen.add(opIdKey(element.id));
+    }
+    return rga;
+  }
+
   constructor(replicaId: string) {
     if (replicaId.length === 0) {
       throw new Error("replicaId must be a non-empty string");

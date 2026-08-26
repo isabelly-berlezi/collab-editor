@@ -7,6 +7,12 @@ arrive while a caret sits in the page; this is what sends it.
 
 from __future__ import annotations
 
+import sys
+
+import subprocess
+
+import socket
+
 import asyncio
 import threading
 import time
@@ -88,9 +94,15 @@ class Client:
         await self.ws.send(wire.encode_hello(self.doc, self.replica, since=self.seq))
         frame = wire.decode_server_frame(await self._recv())
         assert isinstance(frame, wire.Welcome), frame
+        if frame.snapshot is not None:
+            # The server could not replay us there, so it sent the state itself.
+            # Our OWN replica id is kept: adopting the one in the snapshot would
+            # mean minting identifiers under the server's name.
+            self.rga = RGA.from_snapshot(frame.snapshot, replica_id=self.replica)
         for seq, op in frame.ops:
             self.rga.apply(op)
             self.seq = seq
+        self.seq = max(self.seq, frame.seq) if frame.snapshot is not None else self.seq
         return frame
 
     async def type(self, index: int, text: str) -> None:
@@ -192,3 +204,48 @@ async def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> Non
 def server_state(doc: str) -> list[tuple[object, str, bool]]:
     """The authoritative replica's structure, for a three-way comparison."""
     return HUB.room(doc).doc.replica.state()
+
+
+# ----------------------------------------------------------------------
+# Real server processes, for the multi-node and restart tests
+# ----------------------------------------------------------------------
+
+
+def free_port() -> int:
+    """A port the OS says is free, released immediately for uvicorn to claim."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def start_node(port: int, timeout: float = 30.0) -> subprocess.Popen:
+    """Run the app in a SEPARATE process, and wait until it accepts connections.
+
+    A real process, not another app instance in this one. Two nodes in one
+    interpreter would share module-level state, and the whole point of the
+    multi-node tests is that they share nothing except Postgres.
+    """
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "uvicorn", "server.app:app",
+            "--host", "127.0.0.1", "--port", str(port), "--log-level", "error",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return proc
+        except OSError:
+            if proc.poll() is not None:
+                raise RuntimeError(f"node on {port} exited during start-up")
+            time.sleep(0.05)
+    proc.kill()
+    raise RuntimeError(f"node on {port} did not start within {timeout}s")
+
+
+def stop_node(proc: subprocess.Popen) -> None:
+    proc.kill()
+    proc.wait(timeout=15)

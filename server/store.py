@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS operations (
     PRIMARY KEY (doc_id, seq)
 );
 
+-- The sequencer. A separate counter rather than MAX(seq) over operations,
+-- because compaction deletes operations a snapshot has absorbed and the maximum
+-- would then walk backwards and hand out numbers already used.
+CREATE TABLE IF NOT EXISTS document_seq (
+    doc_id text   NOT NULL PRIMARY KEY,
+    seq    bigint NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS snapshots (
     doc_id     text        NOT NULL,
     seq        bigint      NOT NULL,
@@ -126,6 +134,48 @@ class Store:
                 (doc_id, seq, json.dumps(encode_op(op))),
             )
 
+    def next_seq(self, doc_id: str) -> int:
+        """Allocate the next position in this document's log, atomically.
+
+        THE reason multiple nodes can serve one document. Sequence numbers were
+        assigned in memory before this, which is correct for exactly one process
+        and silently catastrophic for two: both would hand out 1, 2, 3 for
+        DIFFERENT operations, and every client's catch-up cursor would then mean
+        something different depending on which node it happened to reach.
+
+        One statement, so two nodes racing cannot both receive the same number:
+        the conflicting insert is serialised by the primary key and the update
+        reads the row it just locked.
+        """
+        with self._connection().cursor() as cur:
+            cur.execute(
+                "INSERT INTO document_seq (doc_id, seq) VALUES (%s, 1) "
+                "ON CONFLICT (doc_id) DO UPDATE SET seq = document_seq.seq + 1 "
+                "RETURNING seq",
+                (doc_id,),
+            )
+            return int(cur.fetchone()[0])
+
+    def current_seq(self, doc_id: str) -> int:
+        """The highest position handed out so far. 0 for an untouched document."""
+        with self._connection().cursor() as cur:
+            cur.execute("SELECT seq FROM document_seq WHERE doc_id = %s", (doc_id,))
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+
+    def notify(self, doc_id: str) -> None:
+        """Wake every node serving this document.
+
+        Carries NO payload, deliberately. The operation is already durable in the
+        log, so the notification only has to say "there is something new for this
+        document" and let each node read what it is missing. That makes a lost or
+        coalesced notification harmless, keeps the 8000 byte payload limit
+        irrelevant, and means a node that was down while the notification fired
+        catches up the moment it reads the log again.
+        """
+        with self._connection().cursor() as cur:
+            cur.execute("SELECT pg_notify('collab_doc', %s)", (doc_id,))
+
     def write_snapshot(self, doc_id: str, seq: int, state: dict) -> None:
         with self._connection().cursor() as cur:
             cur.execute(
@@ -182,6 +232,16 @@ class Store:
 
         return LoadedDocument(snapshot=snapshot, snapshot_seq=snapshot_seq, ops=ops)
 
+    def ops_after(self, doc_id: str, seq: int) -> list[tuple[int, Op]]:
+        """Everything logged after `seq`, in order. The multi-node read path."""
+        with self._connection().cursor() as cur:
+            cur.execute(
+                "SELECT seq, op FROM operations WHERE doc_id = %s AND seq > %s "
+                "ORDER BY seq ASC",
+                (doc_id, seq),
+            )
+            return [(int(row[0]), decode_op(row[1])) for row in cur.fetchall()]
+
     def documents(self) -> list[str]:
         """Every document that has anything stored, snapshotted or logged."""
         with self._connection().cursor() as cur:
@@ -196,6 +256,7 @@ class Store:
         with self._connection().cursor() as cur:
             cur.execute("DELETE FROM operations WHERE doc_id = %s", (doc_id,))
             cur.execute("DELETE FROM snapshots WHERE doc_id = %s", (doc_id,))
+            cur.execute("DELETE FROM document_seq WHERE doc_id = %s", (doc_id,))
 
     def delete_documents_with_prefix(self, prefix: str) -> None:
         """Remove every document whose id starts with `prefix`.
@@ -209,8 +270,9 @@ class Store:
         with self._connection().cursor() as cur:
             cur.execute("DELETE FROM operations WHERE strpos(doc_id, %s) = 1", (prefix,))
             cur.execute("DELETE FROM snapshots WHERE strpos(doc_id, %s) = 1", (prefix,))
+            cur.execute("DELETE FROM document_seq WHERE strpos(doc_id, %s) = 1", (prefix,))
 
     def truncate(self) -> None:
         """Wipe everything. For tests only; never called by the application."""
         with self._connection().cursor() as cur:
-            cur.execute("TRUNCATE operations, snapshots")
+            cur.execute("TRUNCATE operations, snapshots, document_seq")

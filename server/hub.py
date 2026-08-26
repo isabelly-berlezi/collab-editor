@@ -131,6 +131,20 @@ class Document:
         self._admitted_inserts: set[OpId] = set()
         self._admitted_deletes: set[OpId] = set()
         self._ops_since_snapshot = 0
+        # How far along the SHARED log this node has consumed, contiguously.
+        #
+        # Deliberately NOT the same as `_seq`. `_seq` is a high-water mark: the
+        # largest position this node has assigned or seen. Reading peers from it
+        # loses data, and this took a failing convergence test to find. Assigning
+        # position 8 to a local edit lifts the mark to 8 while a peer's positions
+        # 5, 6 and 7 may not have been written yet, and a read "after 8" then
+        # skips them for ever. Positions are allocated by the database in one
+        # order and become visible in another.
+        self._read_through = 0
+        # The highest position compaction has deleted. Operations at or below it
+        # no longer exist, so no client can be brought up to date by replaying
+        # from before it.
+        self._compacted_through = 0
         if store is not None:
             self._restore(store)
 
@@ -143,6 +157,10 @@ class Document:
         is absorbed rather than corrupting the replica.
         """
         loaded = store.load(self.doc_id)
+        # The counter, not the log, is authoritative for where numbering resumes:
+        # compaction removes operations a snapshot absorbed, so the highest
+        # surviving row understates what has been handed out.
+        allocated = store.current_seq(self.doc_id)
         if loaded.snapshot is not None:
             self.replica = RGA.from_snapshot(loaded.snapshot)
         for seq, op in loaded.ops:
@@ -152,7 +170,11 @@ class Document:
             else:
                 self._admitted_deletes.add(op.target)
             self._log.append(LoggedOp(seq=seq, op=op))
-        self._seq = loaded.seq
+        self._seq = max(loaded.seq, allocated)
+        # Everything replayed above came from the log in order, so the contiguous
+        # prefix consumed is wherever that replay ended.
+        self._read_through = loaded.seq
+        self._compacted_through = loaded.snapshot_seq
 
     @property
     def seq(self) -> int:
@@ -182,9 +204,19 @@ class Document:
         else:
             raise TypeError(f"unknown operation type: {type(op).__name__}")
 
+        # Where the sequence number comes from is what makes this single-node or
+        # multi-node. In memory it is a local counter, which is correct for
+        # exactly one process. With a store it is allocated by the DATABASE, so
+        # two nodes serving the same document cannot both hand out the same
+        # number for different operations.
+        if self._store is not None:
+            seq = self._store.next_seq(self.doc_id)
+        else:
+            seq = self._seq + 1
+
         self.replica.apply(op)
-        self._seq += 1
-        entry = LoggedOp(seq=self._seq, op=op)
+        self._seq = max(self._seq, seq)
+        entry = LoggedOp(seq=seq, op=op)
         self._log.append(entry)
 
         if self._store is not None:
@@ -192,6 +224,11 @@ class Document:
             # lets a client treat the echo as an acknowledgement: an operation
             # that has been echoed has definitely been written down.
             self._store.append(self.doc_id, entry.seq, op)
+            # Durable first, THEN tell the other nodes. A notification that
+            # arrived before the row was visible would send every peer looking
+            # for something not there yet, and they would find it only on the
+            # next unrelated notification.
+            self._store.notify(self.doc_id)
             self._ops_since_snapshot += 1
             if self._ops_since_snapshot >= SNAPSHOT_EVERY:
                 self._snapshot()
@@ -215,7 +252,65 @@ class Document:
             return
         self._store.write_snapshot(self.doc_id, self._seq, state)
         self._store.compact(self.doc_id, self._seq)
+        self._compacted_through = self._seq
         self._ops_since_snapshot = 0
+
+    def catch_up(self) -> list[LoggedOp]:
+        """Apply everything the shared log holds that this node has not seen.
+
+        This is the whole of the multi-node read path. A peer's operation is not
+        delivered TO this node; this node goes and reads it, which is why a lost
+        notification costs latency rather than correctness.
+
+        Only operations after this node's own cursor are read, so an operation
+        this node admitted itself is never re-applied: it advanced the cursor
+        past its own sequence number on the way in.
+        """
+        if self._store is None:
+            return []
+        fresh: list[LoggedOp] = []
+        for seq, op in self._store.ops_after(self.doc_id, self._read_through):
+            if seq != self._read_through + 1:
+                # A hole. Some other node allocated this position and has not
+                # written the row yet. Stopping leaves the cursor before the gap
+                # so the missing operation is read on the next pass; skipping
+                # past it would drop it silently and for ever. Every append
+                # notifies, so there is always another pass coming.
+                break
+            self._read_through = seq
+            self._seq = max(self._seq, seq)
+            if isinstance(op, Insert):
+                if op.id in self._admitted_inserts:
+                    continue  # this node admitted it; already applied and logged
+                self._admitted_inserts.add(op.id)
+            else:
+                if op.target in self._admitted_deletes:
+                    continue
+                self._admitted_deletes.add(op.target)
+            self.replica.apply(op)
+            entry = LoggedOp(seq=seq, op=op)
+            self._log.append(entry)
+            fresh.append(entry)
+        return fresh
+
+    def history_from(self, seq: int) -> tuple[dict | None, list[LoggedOp]]:
+        """What a client resuming from `seq` needs in order to reach current state.
+
+        Returns a snapshot when replay cannot do the job, and operations when it
+        can. Compaction deletes the operations a snapshot absorbed, so a client
+        asking from before that point cannot be caught up by replaying: the
+        operations it needs are gone, and the ones that survive anchor to
+        characters it has never heard of.
+
+        That failure is silent and total, which is why this exists. The server
+        holds the document perfectly, sends the handful of operations it still
+        has, and the client buffers every one of them waiting for origins that
+        will never arrive, ending up with an EMPTY document while both sides
+        believe the exchange succeeded.
+        """
+        if seq < self._compacted_through:
+            return self.replica.snapshot(), []
+        return None, self.since(seq)
 
     def since(self, seq: int) -> list[LoggedOp]:
         """Everything logged after `seq`, in order. `since(0)` is the whole log.
@@ -227,7 +322,13 @@ class Document:
         """
         if seq < 0:
             raise ValueError(f"seq must not be negative, got {seq}")
-        return self._log[seq:]
+        # Filtered and sorted rather than sliced. The slice assumed entry `n`
+        # sits at index `n - 1`, which held while one process assigned every
+        # position in order. With several nodes a local edit and a peer's edit
+        # can enter this log out of order, and the slice would then return the
+        # wrong operations rather than merely an odd order.
+        return sorted((entry for entry in self._log if entry.seq > seq),
+                      key=lambda entry: entry.seq)
 
     def __repr__(self) -> str:
         return (
@@ -359,6 +460,16 @@ class Hub:
             room = Room(doc_id, self._store)
             self._rooms[doc_id] = room
         return room
+
+    def existing_room(self, doc_id: str) -> Room | None:
+        """The room if this node is already serving it, else None.
+
+        Distinct from `room()` on purpose. A notification arrives for EVERY
+        document any node touches, and creating a room for each one would make
+        every node materialise every document in memory, which is the opposite
+        of what running more than one node is for.
+        """
+        return self._rooms.get(doc_id)
 
     @property
     def documents(self) -> frozenset[str]:

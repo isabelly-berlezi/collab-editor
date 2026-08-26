@@ -33,6 +33,13 @@ export interface Welcome {
   readonly replica: string;
   readonly seq: number;
   readonly ops: Array<{ seq: number; op: Op }>;
+  /**
+   * The whole document state, sent instead of history.
+   *
+   * Present only when replaying operations cannot reach current state, which is
+   * the case once compaction has deleted the operations a newcomer would need.
+   */
+  readonly snapshot: Record<string, unknown> | null;
 }
 
 export interface OpBroadcast {
@@ -193,8 +200,13 @@ export function decodeServerFrame(text: string): ServerFrame {
       const item = entry as Record<string, unknown>;
       return { seq: requireSeq(item), op: decodeOp(item["op"]) };
     });
+    const rawSnapshot = record["snapshot"];
     return {
       type: "welcome",
+      snapshot:
+        rawSnapshot === null || rawSnapshot === undefined
+          ? null
+          : (rawSnapshot as Record<string, unknown>),
       doc: requireDoc(record),
       replica: String(record["replica"] ?? ""),
       seq: requireSeq(record),
