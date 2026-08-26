@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import ConfigError, database_url, presence_ttl
 from .bus import Bus
 from .hub import Hub, ReplicaTaken
+from .limits import TokenBucket
 from .store import Store
 from .wire import (
     Hello,
@@ -111,6 +112,7 @@ async def _on_document_changed(doc_id: str) -> None:
 # well formed and refused anyway.
 CLOSE_PROTOCOL_ERROR = 1002
 CLOSE_POLICY_VIOLATION = 1008
+CLOSE_UNAUTHORISED = 1008
 
 
 @app.get("/health")
@@ -188,6 +190,20 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
             )
             return
 
+        # Authorisation before membership. Refusing the CONNECTION is what makes
+        # read and write both impossible: there is no way to receive the welcome
+        # frame and no way to submit an operation, because there is no socket.
+        # Checking after joining would leak the document's existence and its
+        # current sequence number to anyone who asked.
+        if STORE is not None and not STORE.is_authorised(doc_id, frame.token):
+            await _refuse(
+                websocket,
+                "unauthorized",
+                "this document requires a token",
+                CLOSE_UNAUTHORISED,
+            )
+            return
+
         try:
             room.join(frame.replica, websocket)
         except ReplicaTaken:
@@ -229,6 +245,11 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
         # it first moves its cursor.
         room.note_presence(replica, None, time.monotonic())
         await _broadcast_presence(room, doc_id)
+
+        # One bucket per CONNECTION, not per replica id. A replica id is chosen
+        # by the client and can be changed at will, so a per-id limit is a limit
+        # an attacker opts out of by picking a new name.
+        bucket = TokenBucket()
 
         # ---- steady state ----------------------------------------------
         while True:
@@ -274,6 +295,16 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
                         "doc_mismatch",
                         f"connected to {doc_id!r} but the operation names {frame.doc!r}",
                     )
+                )
+                continue
+
+            if not bucket.allow(time.monotonic()):
+                # Refused, not disconnected. A burst is what a paste looks like,
+                # and dropping a live editing session over one is worse than the
+                # flood. The client is holding the operation as unconfirmed and
+                # will resend it, so a refusal here costs latency, not data.
+                await websocket.send_text(
+                    encode_error("rate_limited", "too many operations; slow down")
                 )
                 continue
 

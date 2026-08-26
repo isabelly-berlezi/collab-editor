@@ -78,6 +78,8 @@ from .crdt import Delete, Insert, Op, OpId
 __all__ = [
     "PROTOCOL_VERSION",
     "MAX_REPLICA_ID_LENGTH",
+    "MAX_DOC_ID_LENGTH",
+    "MAX_FRAME_BYTES",
     "WireError",
     "Hello",
     "SubmitOp",
@@ -110,6 +112,20 @@ PROTOCOL_VERSION = 1
 # and it is what makes the total order total. Bounding it keeps an op frame small
 # and stops one client from inflating every identifier in the log.
 MAX_REPLICA_ID_LENGTH = 64
+
+# A document id is a dictionary key on every node and a primary key column in
+# Postgres, so an unbounded one is a memory and index problem rather than a
+# cosmetic one. 200 is far past anything a person would type and far short of
+# anything that costs.
+MAX_DOC_ID_LENGTH = 200
+
+# The largest client frame that will be parsed at all.
+#
+# Checked BEFORE json.loads, which is the point: parsing is where an oversized
+# frame becomes expensive, and a megabyte of nested arrays costs real CPU before
+# a single field has been validated. One operation is a couple of hundred bytes,
+# so this is roughly two hundred times the largest legitimate frame.
+MAX_FRAME_BYTES = 64 * 1024
 
 
 class WireError(Exception):
@@ -242,6 +258,11 @@ class Hello:
     doc: str
     replica: str
     since: int = 0
+    # A capability, not an identity. It says "the bearer may open this
+    # document", which is the right shape when there are no user accounts:
+    # inventing a login system to demonstrate authorisation would be a much
+    # larger claim than this project can defend.
+    token: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,12 +297,23 @@ ClientFrame = Hello | SubmitOp | Presence
 
 
 def decode_client_frame(text: str) -> ClientFrame:
-    """Parse and fully validate one frame from outside the trust boundary."""
+    """Parse and fully validate one frame from outside the trust boundary.
+
+    The size check comes first, and before parsing rather than after. Everything
+    below this line trusts that the input is bounded; `json.loads` on an
+    unbounded string is where a hostile client gets to spend the server's CPU
+    and memory before a single field has been looked at.
+    """
+    if len(text) > MAX_FRAME_BYTES:
+        raise WireError(
+            "frame_too_large",
+            f"frame must be at most {MAX_FRAME_BYTES} bytes, got {len(text)}",
+        )
     payload = _parse_object(text)
     _check_version(payload)
     kind = payload.get("t")
     if kind == "hello":
-        _reject_unknown(payload, {"v", "t", "doc", "replica", "since"}, "hello")
+        _reject_unknown(payload, {"v", "t", "doc", "replica", "since", "token"}, "hello")
         replica = payload.get("replica")
         if not isinstance(replica, str):
             raise WireError("bad_replica", "hello.replica must be a string")
@@ -291,7 +323,10 @@ def decode_client_frame(text: str) -> ClientFrame:
             raise WireError("malformed_frame", "hello.since must be an integer")
         if since < 0:
             raise WireError("malformed_frame", f"hello.since must be >= 0, got {since}")
-        return Hello(doc=_require_doc(payload), replica=replica, since=since)
+        token = payload.get("token")
+        if token is not None and (not isinstance(token, str) or len(token) > 512):
+            raise WireError("malformed_frame", "hello.token must be a string of at most 512 characters")
+        return Hello(doc=_require_doc(payload), replica=replica, since=since, token=token)
     if kind == "op":
         _reject_unknown(payload, {"v", "t", "doc", "op"}, "op")
         return SubmitOp(doc=_require_doc(payload), op=decode_op(payload.get("op"), strict=True))
@@ -455,9 +490,16 @@ def _dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
 
-def encode_hello(doc: str, replica: str, since: int = 0) -> str:
+def encode_hello(doc: str, replica: str, since: int = 0, token: str | None = None) -> str:
     return _dumps(
-        {"v": PROTOCOL_VERSION, "t": "hello", "doc": doc, "replica": replica, "since": since}
+        {
+            "v": PROTOCOL_VERSION,
+            "t": "hello",
+            "doc": doc,
+            "replica": replica,
+            "since": since,
+            **({"token": token} if token is not None else {}),
+        }
     )
 
 
@@ -571,6 +613,11 @@ def _require_doc(payload: dict[str, Any]) -> str:
     doc = payload.get("doc")
     if not isinstance(doc, str) or not doc:
         raise WireError("malformed_frame", "frame must carry a non-empty 'doc'")
+    if len(doc) > MAX_DOC_ID_LENGTH:
+        raise WireError(
+            "bad_doc",
+            f"doc id must be at most {MAX_DOC_ID_LENGTH} characters, got {len(doc)}",
+        )
     return doc
 
 

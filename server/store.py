@@ -34,6 +34,8 @@ measured rather than guessed at.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 from dataclasses import dataclass
 
@@ -60,6 +62,18 @@ CREATE TABLE IF NOT EXISTS operations (
 CREATE TABLE IF NOT EXISTS document_seq (
     doc_id text   NOT NULL PRIMARY KEY,
     seq    bigint NOT NULL
+);
+
+-- Which documents are protected, and by what.
+--
+-- The token is stored as a SHA-256 hash, never in the clear. A leaked backup or
+-- an over-broad SELECT then yields nothing usable, which is the whole reason not
+-- to store the secret itself. Absence of a row means the document is PUBLIC,
+-- which is what keeps the open demo open.
+CREATE TABLE IF NOT EXISTS document_acl (
+    doc_id     text        NOT NULL PRIMARY KEY,
+    token_hash text        NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -133,6 +147,44 @@ class Store:
                 "ON CONFLICT (doc_id, seq) DO NOTHING",
                 (doc_id, seq, json.dumps(encode_op(op))),
             )
+
+    # -- access control -------------------------------------------------
+
+    @staticmethod
+    def hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def protect_document(self, doc_id: str, token: str) -> None:
+        """Require `token` to open this document from now on."""
+        if not token:
+            raise ValueError("a protecting token must not be empty")
+        with self._connection().cursor() as cur:
+            cur.execute(
+                "INSERT INTO document_acl (doc_id, token_hash) VALUES (%s, %s) "
+                "ON CONFLICT (doc_id) DO UPDATE SET token_hash = EXCLUDED.token_hash",
+                (doc_id, self.hash_token(token)),
+            )
+
+    def unprotect_document(self, doc_id: str) -> None:
+        with self._connection().cursor() as cur:
+            cur.execute("DELETE FROM document_acl WHERE doc_id = %s", (doc_id,))
+
+    def is_authorised(self, doc_id: str, token: str | None) -> bool:
+        """True when this token may open this document.
+
+        A document with no row is public, so the demo stays open to anyone. A
+        protected document requires the token, compared with `compare_digest`:
+        a plain `==` on secrets returns as soon as two bytes differ, and the time
+        it takes leaks how much of a guess was right.
+        """
+        with self._connection().cursor() as cur:
+            cur.execute("SELECT token_hash FROM document_acl WHERE doc_id = %s", (doc_id,))
+            row = cur.fetchone()
+        if row is None:
+            return True
+        if not token:
+            return False
+        return hmac.compare_digest(row[0], self.hash_token(token))
 
     def next_seq(self, doc_id: str) -> int:
         """Allocate the next position in this document's log, atomically.
@@ -257,6 +309,7 @@ class Store:
             cur.execute("DELETE FROM operations WHERE doc_id = %s", (doc_id,))
             cur.execute("DELETE FROM snapshots WHERE doc_id = %s", (doc_id,))
             cur.execute("DELETE FROM document_seq WHERE doc_id = %s", (doc_id,))
+            cur.execute("DELETE FROM document_acl WHERE doc_id = %s", (doc_id,))
 
     def delete_documents_with_prefix(self, prefix: str) -> None:
         """Remove every document whose id starts with `prefix`.
@@ -271,8 +324,9 @@ class Store:
             cur.execute("DELETE FROM operations WHERE strpos(doc_id, %s) = 1", (prefix,))
             cur.execute("DELETE FROM snapshots WHERE strpos(doc_id, %s) = 1", (prefix,))
             cur.execute("DELETE FROM document_seq WHERE strpos(doc_id, %s) = 1", (prefix,))
+            cur.execute("DELETE FROM document_acl WHERE strpos(doc_id, %s) = 1", (prefix,))
 
     def truncate(self) -> None:
         """Wipe everything. For tests only; never called by the application."""
         with self._connection().cursor() as cur:
-            cur.execute("TRUNCATE operations, snapshots, document_seq")
+            cur.execute("TRUNCATE operations, snapshots, document_seq, document_acl")
