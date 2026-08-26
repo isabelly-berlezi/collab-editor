@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 
-from server.app import app
+from server.app import STORE, app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLIENT_DIR = REPO_ROOT / "client"
@@ -106,9 +106,25 @@ def http_url(server_address: str) -> str:
 
 @pytest.fixture
 def doc(request: pytest.FixtureRequest) -> str:
-    """A document id unique to each test.
+    """A document id unique to each test, and empty when the test starts.
 
-    The hub is process-global and outlives a single test, so sharing a document
-    id would let one test's operations leak into another's assertions.
+    Two different leaks to close, and the second only appeared once task 9 made
+    documents durable.
+
+    WITHIN a run, the hub is process-global and outlives a single test, so a
+    shared id would let one test's operations into another's assertions. The
+    unique name handles that.
+
+    ACROSS runs, the database outlives the whole session, so a stable name now
+    means every run reloads the previous run's document and builds on it. That
+    is not hypothetical: enabling persistence turned twenty passing tests red at
+    once with doubled text, because each was asserting on its own history plus
+    the last run's. A unique name is not enough; the document has to be wiped.
     """
-    return f"doc-{request.node.name}"
+    doc_id = f"doc-{request.node.name}"
+    if STORE is not None:
+        # By PREFIX, because tests derive further ids from this one, such as
+        # f"{doc}-a" and f"{doc}-b" for an isolation test. Wiping only the exact
+        # id leaves those behind and they accumulate across runs.
+        STORE.delete_documents_with_prefix(doc_id)
+    return doc_id

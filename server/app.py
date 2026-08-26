@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import ConfigError, database_url, presence_ttl
 from .hub import Hub, ReplicaTaken
+from .store import Store
 from .wire import (
     Hello,
     Peer,
@@ -41,7 +42,31 @@ CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
 
 # One hub per process. Task 10 gives each node its own and joins them over a
 # pub/sub; nothing here assumes it is the only one.
-HUB = Hub()
+def _build_store() -> Store | None:
+    """A store when the deployment has a database, None when it does not.
+
+    Both are legitimate. The public demo runs deliberately without one, because
+    only /health touched Postgres before this task and provisioning a database
+    for a health check would have bought nothing. A document there lives for as
+    long as the process does, which is honest for a demo and is exactly what the
+    CV declines to claim.
+
+    An ABSENT DATABASE_URL is therefore a supported mode. An unreachable one is
+    not: that is a misconfiguration, and failing at start-up is far better than
+    accepting keystrokes for an hour and losing them all on restart, which is
+    what silently degrading to memory would do.
+    """
+    try:
+        url = database_url()
+    except ConfigError:
+        return None
+    store = Store(url)
+    store.migrate()
+    return store
+
+
+STORE = _build_store()
+HUB = Hub(STORE)
 
 # RFC 6455 close codes. 1002 is a protocol violation -- the frame was not
 # something this server can speak. 1008 is a policy violation -- the frame was

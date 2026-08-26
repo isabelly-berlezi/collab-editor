@@ -303,6 +303,75 @@ class RGA:
         """The document as a user sees it, tombstones omitted."""
         return "".join(e.value for e in self._elements if not e.deleted)
 
+    def snapshot(self) -> dict[str, object]:
+        """A serialisable copy of the whole replica, for durable storage.
+
+        Only meaningful when nothing is buffered. `_waiting` and
+        `_pending_deletes` hold operations that arrived before the thing they
+        depend on, and an operation that has not been placed yet has no position
+        to record. Snapshotting mid-buffer would silently drop it, so this
+        refuses instead: the caller snapshots from a consistent point or not at
+        all.
+
+        Tombstones are included. They are not decoration: an operation still in
+        flight may anchor to a deleted character, so a snapshot that dropped them
+        would lose the anchor and place a later insert somewhere else entirely.
+        That is the CRDT's cost being paid on disk as well as in memory, and
+        compaction is bounded by it rather than by visible length.
+        """
+        if self.pending:
+            raise ValueError(
+                f"refusing to snapshot with {self.pending} buffered operation(s): "
+                "the state is not causally consistent"
+            )
+        return {
+            "v": 1,
+            "replica": self._replica,
+            "clock": self._clock,
+            "elements": [
+                {"id": f"{e.id.ts}@{e.id.replica}", "c": e.value, "d": e.deleted}
+                for e in self._elements
+            ],
+        }
+
+    @classmethod
+    def from_snapshot(cls, data: dict[str, object]) -> RGA:
+        """Rebuild a replica from `snapshot()`.
+
+        The element order is taken as authoritative rather than recomputed. It
+        was produced by the same total order this class implements, so sorting it
+        again would be doing identical work to reach an identical answer, and any
+        disagreement would mean the stored data was already corrupt.
+        """
+        version = data.get("v")
+        if version != 1:
+            raise ValueError(f"unsupported snapshot version: {version!r}")
+        replica = data.get("replica")
+        if not isinstance(replica, str) or not replica:
+            raise ValueError("snapshot is missing a replica id")
+        clock = data.get("clock")
+        if not isinstance(clock, int) or clock < 0:
+            raise ValueError(f"snapshot clock must be a non-negative integer, got {clock!r}")
+
+        rga = cls(replica)
+        rga._clock = clock
+        raw_elements = data.get("elements")
+        if not isinstance(raw_elements, list):
+            raise ValueError("snapshot elements must be a list")
+        for raw in raw_elements:
+            if not isinstance(raw, dict):
+                raise ValueError("snapshot element must be an object")
+            ts_text, _, id_replica = str(raw["id"]).partition("@")
+            element = Element(
+                id=OpId(ts=int(ts_text), replica=id_replica),
+                value=str(raw["c"]),
+                deleted=bool(raw["d"]),
+            )
+            rga._elements.append(element)
+            rga._by_id[element.id] = element
+            rga._seen.add(element.id)
+        return rga
+
     def state(self) -> list[tuple[OpId, str, bool]]:
         """Full structural state, tombstones included.
 

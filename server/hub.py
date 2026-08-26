@@ -33,6 +33,7 @@ from typing import Protocol
 
 from .config import DEFAULT_PRESENCE_TTL_SECONDS
 from .crdt import RGA, Delete, Insert, Op, OpId
+from .store import Store
 
 __all__ = [
     "Session",
@@ -43,7 +44,15 @@ __all__ = [
     "ReplicaTaken",
     "PresenceEntry",
     "PRESENCE_TTL_SECONDS",
+    "SNAPSHOT_EVERY",
 ]
+
+
+# Operations between snapshots. Small enough that a restart replays a trivial
+# amount, large enough that the snapshot write is not on the hot path of every
+# keystroke. The right value is a measurement, not a guess, and task 12 is where
+# it gets one.
+SNAPSHOT_EVERY = 50
 
 
 # How long a presence entry survives without being refreshed. Generous relative
@@ -100,8 +109,13 @@ class LoggedOp:
 class Document:
     """One document: an authoritative replica plus its ordered operation log."""
 
-    def __init__(self, doc_id: str) -> None:
+    def __init__(self, doc_id: str, store: Store | None = None) -> None:
         self.doc_id = doc_id
+        # Optional so the pure logic stays testable without a database. When it
+        # is absent the document behaves exactly as it did before task 9, which
+        # is also what makes the persistence tests meaningful: they compare
+        # against a version of the same class that is definitely not persisting.
+        self._store = store
         # A replica id no client can claim: the wire format bounds a client's id
         # to printable text, and this one is namespaced anyway. The server never
         # originates an operation, so this id never actually reaches an OpId --
@@ -116,6 +130,29 @@ class Document:
         # operation to the log twice and growing task 9's replay unboundedly.
         self._admitted_inserts: set[OpId] = set()
         self._admitted_deletes: set[OpId] = set()
+        self._ops_since_snapshot = 0
+        if store is not None:
+            self._restore(store)
+
+    def _restore(self, store: Store) -> None:
+        """Rebuild from durable storage: snapshot first, then replay the tail.
+
+        Replaying the tail through `apply` rather than trusting it blindly is
+        deliberate. `apply` is idempotent and order-independent, so a log that
+        somehow contains a duplicate or an operation whose dependency is missing
+        is absorbed rather than corrupting the replica.
+        """
+        loaded = store.load(self.doc_id)
+        if loaded.snapshot is not None:
+            self.replica = RGA.from_snapshot(loaded.snapshot)
+        for seq, op in loaded.ops:
+            self.replica.apply(op)
+            if isinstance(op, Insert):
+                self._admitted_inserts.add(op.id)
+            else:
+                self._admitted_deletes.add(op.target)
+            self._log.append(LoggedOp(seq=seq, op=op))
+        self._seq = loaded.seq
 
     @property
     def seq(self) -> int:
@@ -149,7 +186,36 @@ class Document:
         self._seq += 1
         entry = LoggedOp(seq=self._seq, op=op)
         self._log.append(entry)
+
+        if self._store is not None:
+            # Durable BEFORE the caller broadcasts it. That ordering is what
+            # lets a client treat the echo as an acknowledgement: an operation
+            # that has been echoed has definitely been written down.
+            self._store.append(self.doc_id, entry.seq, op)
+            self._ops_since_snapshot += 1
+            if self._ops_since_snapshot >= SNAPSHOT_EVERY:
+                self._snapshot()
         return entry
+
+    def _snapshot(self) -> None:
+        """Write a snapshot, then delete what it absorbed.
+
+        Strictly in that order. Compacting first would leave a window in which a
+        crash loses the document outright, and no amount of care elsewhere
+        recovers from that.
+
+        A replica with buffered operations refuses to snapshot, and that is
+        survivable rather than fatal: the counter is left alone so the next
+        admitted operation tries again, once the missing dependency has landed.
+        """
+        assert self._store is not None
+        try:
+            state = self.replica.snapshot()
+        except ValueError:
+            return
+        self._store.write_snapshot(self.doc_id, self._seq, state)
+        self._store.compact(self.doc_id, self._seq)
+        self._ops_since_snapshot = 0
 
     def since(self, seq: int) -> list[LoggedOp]:
         """Everything logged after `seq`, in order. `since(0)` is the whole log.
@@ -173,8 +239,8 @@ class Document:
 class Room:
     """A document plus the connections currently editing it."""
 
-    def __init__(self, doc_id: str) -> None:
-        self.doc = Document(doc_id)
+    def __init__(self, doc_id: str, store: Store | None = None) -> None:
+        self.doc = Document(doc_id, store)
         self._members: dict[str, Session] = {}
         # Deliberately NOT on Document. Presence has a different lifecycle from
         # document state and must not be reachable from anything that persists,
@@ -281,13 +347,16 @@ class Room:
 class Hub:
     """Every document this node is currently serving, created on first use."""
 
-    def __init__(self) -> None:
+    def __init__(self, store: Store | None = None) -> None:
         self._rooms: dict[str, Room] = {}
+        self._store = store
 
     def room(self, doc_id: str) -> Room:
         room = self._rooms.get(doc_id)
         if room is None:
-            room = Room(doc_id)
+            # First touch of a document in this process loads it from storage,
+            # which is what makes a restart invisible to a returning client.
+            room = Room(doc_id, self._store)
             self._rooms[doc_id] = room
         return room
 
