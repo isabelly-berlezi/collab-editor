@@ -38,15 +38,33 @@
 
 import { RGA } from "./crdt.js";
 import type { Op, OpId } from "./crdt.js";
-import { WireError, decodeServerFrame, encodeHello, encodeSubmitOp } from "./wire.js";
+import {
+  WireError,
+  decodeServerFrame,
+  encodeHello,
+  encodePresence,
+  encodeSubmitOp,
+} from "./wire.js";
+import type { Peer } from "./wire.js";
 
 export type ConnectionState = "connecting" | "live" | "offline" | "refused";
+
+/**
+ * How often to re-announce this client's caret.
+ *
+ * Comfortably under the server's presence TTL, so an ordinary scheduling hiccup
+ * or a slow frame does not make this participant flicker out of everyone else's
+ * list and back in. The announcement doubles as the liveness heartbeat, so there
+ * is no separate ping to keep in step with it.
+ */
+const PRESENCE_HEARTBEAT_MS = 5000;
 
 export interface EditorOptions {
   readonly textarea: HTMLTextAreaElement;
   readonly doc: string;
   readonly replica: string;
   readonly onStatus?: (state: ConnectionState, detail: string) => void;
+  readonly onPeers?: (peers: readonly Peer[]) => void;
 }
 
 // ----------------------------------------------------------------------
@@ -122,6 +140,7 @@ export class Editor {
   private readonly doc: string;
   private readonly rga: RGA;
   private readonly onStatus: (state: ConnectionState, detail: string) => void;
+  private readonly onPeers: (peers: readonly Peer[]) => void;
 
   private socket: WebSocket | null = null;
   private lastText = "";
@@ -129,6 +148,18 @@ export class Editor {
   /** Operations created while the socket was down. Task 8 hardens this. */
   private readonly outbox: Op[] = [];
   private reconnectTimer: number | null = null;
+  private presenceTimer: number | null = null;
+  /**
+   * Last caret announced, so an unchanged caret is not re-sent on every event.
+   *
+   * `undefined` means "nothing announced yet" and `null` means "the caret is at
+   * the very start", which has no character in front of it to name. Those are
+   * genuinely different states and must not share a value: using `null` for
+   * both made the no-change check suppress the very first announcement of an
+   * empty document, so a client that had never typed never announced at all and
+   * the heartbeat never sent a single frame.
+   */
+  private lastCaret: string | null | undefined = undefined;
   private closed = false;
 
   constructor(options: EditorOptions) {
@@ -136,11 +167,30 @@ export class Editor {
     this.doc = options.doc;
     this.rga = new RGA(options.replica);
     this.onStatus = options.onStatus ?? (() => undefined);
+    this.onPeers = options.onPeers ?? (() => undefined);
     this.textarea.addEventListener("input", () => this.onLocalInput());
+    // Every way a caret can move without changing the text. `selectionchange`
+    // would be tidier but is not reliably delivered for textarea in every
+    // browser, so these cover the cases a person actually produces.
+    for (const event of ["keyup", "click", "focus", "select"]) {
+      this.textarea.addEventListener(event, () => this.announcePresence());
+    }
   }
 
   get replicaId(): string {
     return this.rga.replicaId;
+  }
+
+  /**
+   * Resolve a peer's caret identifier to a visible index in THIS replica.
+   *
+   * The wire carries an identifier rather than an offset, so every client has to
+   * do this locally: the same character sits at a different index for two people
+   * who have applied a different number of operations so far. Resolving it here,
+   * against this replica, is what makes a remote caret mean the same place.
+   */
+  indexOfCaret(caret: OpId | null): number {
+    return this.rga.indexOfAnchor(caret);
   }
 
   /** Visible length in code points, and the tombstones held behind it. */
@@ -165,6 +215,11 @@ export class Editor {
     });
     socket.addEventListener("close", () => {
       this.socket = null;
+      // Stop announcing into a socket that is gone. The server drops this
+      // client's presence on disconnect anyway, and expiry is the backstop for
+      // a drop it never noticed.
+      this.stopHeartbeat();
+      this.onPeers([]);
       if (!this.closed) {
         this.onStatus("offline", "reconnecting");
         this.scheduleReconnect();
@@ -177,12 +232,52 @@ export class Editor {
 
   close(): void {
     this.closed = true;
+    this.stopHeartbeat();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.socket?.close();
     this.socket = null;
+  }
+
+  /**
+   * Tell the server where the caret is, if it has moved.
+   *
+   * The caret is sent as the IDENTIFIER of the character it follows, never as an
+   * offset. An offset would be wrong the instant any peer inserted ahead of it,
+   * which is the same bug the local caret anchoring exists to prevent; sending
+   * one would just move that bug onto everyone else's screen.
+   */
+  private announcePresence(force = false): void {
+    if (this.socket === null || this.socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const caret = this.rga.anchorAt(
+      utf16ToCodePoint(this.textarea.value, this.textarea.selectionStart),
+    );
+    const key = caret === null ? null : `${caret.ts}@${caret.replica}`;
+    if (!force && key === this.lastCaret) {
+      return;
+    }
+    this.lastCaret = key;
+    this.socket.send(encodePresence(this.doc, caret));
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.presenceTimer = window.setInterval(() => {
+      // Force a send even when the caret has not moved: this is what keeps the
+      // entry from expiring, so it must not be suppressed by the no-change check.
+      this.announcePresence(true);
+    }, PRESENCE_HEARTBEAT_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.presenceTimer !== null) {
+      window.clearInterval(this.presenceTimer);
+      this.presenceTimer = null;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -220,12 +315,20 @@ export class Editor {
       this.seq = frame.seq;
       this.flushOutbox();
       this.reportLive();
+      this.announcePresence(true);
+      this.startHeartbeat();
       return;
     }
     if (frame.type === "op") {
       this.applyRemote([frame.op]);
       this.seq = frame.seq;
       this.reportLive();
+      return;
+    }
+    if (frame.type === "presence") {
+      // Presence is a whole list every time, so this replaces rather than
+      // merges. A client that missed a broadcast is corrected by the next one.
+      this.onPeers(frame.peers.filter((peer) => peer.replica !== this.rga.replicaId));
       return;
     }
     // An error frame. `replica_taken` is the one worth surfacing plainly: it

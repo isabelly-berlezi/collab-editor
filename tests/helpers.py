@@ -17,7 +17,7 @@ from websockets.asyncio.client import connect
 
 from server import wire
 from server.app import HUB
-from server.crdt import RGA
+from server.crdt import RGA, OpId
 
 RECV_TIMEOUT = 5.0
 
@@ -77,6 +77,10 @@ class Client:
         self.rga = RGA(replica)
         self.seq = 0
         self.ws: object = None
+        # Latest presence list this client has been told about. Updated by any
+        # helper that reads frames, so a test can assert on it without having to
+        # know where in the stream the presence frame happened to land.
+        self.peers: list[wire.Peer] = []
 
     async def connect(self) -> wire.Welcome:
         """Open a socket and catch up from this client's cursor."""
@@ -101,10 +105,20 @@ class Client:
         await self.ws.send(payload)
 
     async def pump(self, count: int) -> list[wire.OpBroadcast]:
-        """Receive exactly `count` operation broadcasts and apply each."""
+        """Receive exactly `count` OPERATION broadcasts and apply each.
+
+        Presence frames are consumed and recorded rather than counted. They can
+        arrive at any point once task 7 landed, and a real client separates the
+        two streams too: presence changes who is listed, operations change the
+        document. A helper that choked on an interleaved presence frame would be
+        testing the helper's assumptions rather than the server.
+        """
         received: list[wire.OpBroadcast] = []
-        for _ in range(count):
+        while len(received) < count:
             frame = wire.decode_server_frame(await self._recv())
+            if isinstance(frame, wire.PresenceBroadcast):
+                self.peers = frame.peers
+                continue
             assert isinstance(frame, wire.OpBroadcast), frame
             self.rga.apply(frame.op)
             self.seq = frame.seq
@@ -112,7 +126,38 @@ class Client:
         return received
 
     async def next_frame(self) -> wire.ServerFrame:
-        return wire.decode_server_frame(await self._recv())
+        """The next frame that is NOT presence.
+
+        Presence is an out-of-band stream that can interleave anywhere, so it is
+        recorded and skipped rather than returned. A caller that actually wants
+        to observe presence asks for it by name with `next_presence`, which
+        keeps a test's intent visible instead of depending on frame ordering.
+        """
+        while True:
+            frame = wire.decode_server_frame(await self._recv())
+            if isinstance(frame, wire.PresenceBroadcast):
+                self.peers = frame.peers
+                continue
+            return frame
+
+    async def announce_caret(self, caret: OpId | None = None) -> None:
+        """Tell the server where this client's caret is.
+
+        Takes an OpId, not an encoded string: the wire encoding belongs to
+        wire.py and a helper that accepted both would make double-encoding easy.
+        """
+        await self.ws.send(wire.encode_presence(self.doc, caret))
+
+    async def next_presence(self) -> wire.PresenceBroadcast:
+        """Read frames until a presence broadcast arrives, and return it."""
+        while True:
+            frame = wire.decode_server_frame(await self._recv())
+            if isinstance(frame, wire.PresenceBroadcast):
+                self.peers = frame.peers
+                return frame
+            if isinstance(frame, wire.OpBroadcast):
+                self.rga.apply(frame.op)
+                self.seq = frame.seq
 
     async def _recv(self) -> str:
         # Every read is bounded. An unbounded `recv` on a transport bug hangs the

@@ -45,7 +45,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Browser, BrowserContext, Page
+from playwright.sync_api import Browser, BrowserContext, Page, expect
 
 from page_helpers import (
     await_converged,
@@ -279,3 +279,81 @@ def test_capture_a_screenshot_of_both_windows(
     assert (ARTIFACTS / "two-browsers-alice.png").is_file()
     assert (ARTIFACTS / "two-browsers-bob.png").is_file()
     assert len(converged) == 28 + 44 + 44
+
+
+# ----------------------------------------------------------------------
+# Task 7: presence
+# ----------------------------------------------------------------------
+
+
+def test_a_second_browser_appears_in_the_first_browsers_presence_list(
+    two_contexts: tuple[BrowserContext, BrowserContext], http_url: str, doc: str
+) -> None:
+    """The plan's task-7 verification, in real browsers.
+
+    Presence is asserted through the INTERFACE, not the socket. A server that
+    tracks presence perfectly while the page never renders it has not delivered
+    the feature, and the socket-level tests in `test_presence.py` already cover
+    the protocol.
+    """
+    alice_ctx, bob_ctx = two_contexts
+    alice = alice_ctx.new_page()
+    open_document(alice, http_url, doc)
+
+    # Alone to begin with.
+    expect(alice.locator("#peers")).to_have_attribute("data-count", "0", timeout=10_000)
+    assert "only you" in alice.inner_text("#peers")
+
+    bob = bob_ctx.new_page()
+    open_document(bob, http_url, doc)
+
+    # Bob shows up in Alice's list, identified by a prefix of his replica id.
+    expect(alice.locator("#peers")).to_have_attribute("data-count", "1", timeout=10_000)
+    bob_replica = replica_of(bob, doc)
+    assert bob_replica[:8] in alice.inner_text("#peers")
+
+    # And Alice shows up in Bob's, so this is not one-directional.
+    expect(bob.locator("#peers")).to_have_attribute("data-count", "1", timeout=10_000)
+
+    # Bob leaves. Alice must notice, well inside the expiry window.
+    bob.close()
+    expect(alice.locator("#peers")).to_have_attribute("data-count", "0", timeout=10_000)
+    assert "only you" in alice.inner_text("#peers")
+
+
+def test_presence_survives_a_peer_sitting_idle(
+    two_contexts: tuple[BrowserContext, BrowserContext], http_url: str, doc: str
+) -> None:
+    """A participant who stops typing must NOT expire.
+
+    The heartbeat exists for exactly this: presence expires on silence, and a
+    person reading rather than typing is silent. Without the heartbeat this test
+    fails after the TTL, which is the bug it is here to prevent.
+
+    The wait must EXCEED the presence TTL or this test proves nothing. conftest
+    sets an 8 second TTL for the session precisely so that is affordable; at the
+    15 second production default this test would have to run for 16 seconds.
+    Confirmed to discriminate by mutation: disabling the client heartbeat turns
+    it red.
+    """
+    alice_ctx, bob_ctx = two_contexts
+    alice, bob = alice_ctx.new_page(), bob_ctx.new_page()
+    open_document(alice, http_url, doc)
+    open_document(bob, http_url, doc)
+    expect(alice.locator("#peers")).to_have_attribute("data-count", "1", timeout=10_000)
+
+    # Bob just sits there, past the presence window.
+    alice.wait_for_timeout(11_000)
+
+    # Alice then moves her own caret. This matters and is not incidental:
+    # expiry is swept on READ, so it is Alice's announcement that forces the
+    # server to re-evaluate who is still present and broadcast the answer.
+    # Without this the page would simply keep rendering its last known list and
+    # the assertion below would pass whether or not Bob's heartbeat existed,
+    # which is exactly how the first version of this test fooled itself.
+    alice.click("#editor")
+    alice.keyboard.type("x")
+    alice.wait_for_timeout(1_500)
+
+    # Bob is still here, because his client kept announcing while idle.
+    expect(alice.locator("#peers")).to_have_attribute("data-count", "1", timeout=5_000)

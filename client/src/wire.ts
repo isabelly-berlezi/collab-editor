@@ -48,7 +48,18 @@ export interface ErrorFrame {
   readonly detail: string;
 }
 
-export type ServerFrame = Welcome | OpBroadcast | ErrorFrame;
+export interface Peer {
+  readonly replica: string;
+  readonly caret: OpId | null;
+}
+
+export interface PresenceBroadcast {
+  readonly type: "presence";
+  readonly doc: string;
+  readonly peers: readonly Peer[];
+}
+
+export type ServerFrame = Welcome | OpBroadcast | ErrorFrame | PresenceBroadcast;
 
 // ----------------------------------------------------------------------
 // Encoding (what this client sends)
@@ -68,6 +79,21 @@ export function encodeOp(op: Op): Record<string, unknown> {
 
 export function encodeHello(doc: string, replica: string, since = 0): string {
   return JSON.stringify({ v: PROTOCOL_VERSION, t: "hello", doc, replica, since });
+}
+
+/**
+ * Announce where this client's caret is.
+ *
+ * Carries no replica id. The server attributes presence to the connection it
+ * arrived on, so there is no field here to put somebody else's name in.
+ */
+export function encodePresence(doc: string, caret: OpId | null): string {
+  return JSON.stringify({
+    v: PROTOCOL_VERSION,
+    t: "presence",
+    doc,
+    caret: caret === null ? null : `${caret.ts}@${caret.replica}`,
+  });
 }
 
 export function encodeSubmitOp(doc: string, op: Op): string {
@@ -182,6 +208,27 @@ export function decodeServerFrame(text: string): ServerFrame {
       seq: requireSeq(record),
       op: decodeOp(record["op"]),
     };
+  }
+  if (kind === "presence") {
+    const rawPeers = record["peers"];
+    if (!Array.isArray(rawPeers)) {
+      throw new WireError("malformed_frame", "presence.peers must be a list");
+    }
+    const peers: Peer[] = rawPeers.map((entry) => {
+      const item = entry as Record<string, unknown>;
+      const replica = item["replica"];
+      if (typeof replica !== "string") {
+        throw new WireError("bad_replica", "presence.peers[].replica must be a string");
+      }
+      const rawCaret = item["caret"];
+      return {
+        replica,
+        caret: rawCaret === null || rawCaret === undefined
+          ? null
+          : decodeOpId(rawCaret, "presence.caret"),
+      };
+    });
+    return { type: "presence", doc: requireDoc(record), peers };
   }
   if (kind === "error") {
     return {

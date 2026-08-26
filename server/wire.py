@@ -81,10 +81,13 @@ __all__ = [
     "WireError",
     "Hello",
     "SubmitOp",
+    "Presence",
     "ClientFrame",
     "Welcome",
     "OpBroadcast",
     "ErrorFrame",
+    "Peer",
+    "PresenceBroadcast",
     "ServerFrame",
     "encode_op_id",
     "decode_op_id",
@@ -97,6 +100,8 @@ __all__ = [
     "encode_welcome",
     "encode_op_broadcast",
     "encode_error",
+    "encode_presence",
+    "encode_presence_broadcast",
 ]
 
 PROTOCOL_VERSION = 1
@@ -247,7 +252,27 @@ class SubmitOp:
     op: Op
 
 
-ClientFrame = Hello | SubmitOp
+@dataclass(frozen=True, slots=True)
+class Presence:
+    """Where one client's caret is sitting, right now.
+
+    Deliberately does NOT carry a replica id. The server attributes presence to
+    the connection it arrived on, so a client cannot announce a position on
+    somebody else's behalf. `SubmitOp` gets the same treatment for the same
+    reason: identity comes from the socket, never from the payload.
+
+    `caret` is an `OpId`, not an offset, because that is how the editor itself
+    addresses the caret. An index would be stale the moment any peer inserted
+    ahead of it, which is the exact bug the caret anchoring exists to avoid.
+    `None` means the caret sits before the first character, which has no
+    identifier to name.
+    """
+
+    doc: str
+    caret: OpId | None
+
+
+ClientFrame = Hello | SubmitOp | Presence
 
 
 def decode_client_frame(text: str) -> ClientFrame:
@@ -270,6 +295,11 @@ def decode_client_frame(text: str) -> ClientFrame:
     if kind == "op":
         _reject_unknown(payload, {"v", "t", "doc", "op"}, "op")
         return SubmitOp(doc=_require_doc(payload), op=decode_op(payload.get("op"), strict=True))
+    if kind == "presence":
+        _reject_unknown(payload, {"v", "t", "doc", "caret"}, "presence")
+        raw_caret = payload.get("caret")
+        caret = None if raw_caret is None else decode_op_id(raw_caret, "presence.caret")
+        return Presence(doc=_require_doc(payload), caret=caret)
     raise WireError("unknown_type", f"unknown frame type: {kind!r}")
 
 
@@ -316,7 +346,34 @@ class ErrorFrame:
     detail: str
 
 
-ServerFrame = Welcome | OpBroadcast | ErrorFrame
+@dataclass(frozen=True, slots=True)
+class Peer:
+    """One other participant, and where their caret is."""
+
+    replica: str
+    caret: OpId | None
+
+
+@dataclass(frozen=True, slots=True)
+class PresenceBroadcast:
+    """Everyone currently present in the document, as a whole list.
+
+    The whole set every time rather than a diff. Presence is small and changes
+    rarely compared with keystrokes, and a full list is idempotent: a client that
+    misses one broadcast is corrected by the next one instead of drifting, which
+    a stream of joins and leaves would not guarantee. Task 8's reconnection work
+    gets this property for free.
+
+    This never enters the operation log. Presence is EPHEMERAL: it has a
+    different lifecycle from document state, it is never replayed to a joining
+    client as history, and it expires on its own if a client goes quiet.
+    """
+
+    doc: str
+    peers: list[Peer]
+
+
+ServerFrame = Welcome | OpBroadcast | ErrorFrame | PresenceBroadcast
 
 
 def decode_server_frame(text: str) -> ServerFrame:
@@ -348,6 +405,25 @@ def decode_server_frame(text: str) -> ServerFrame:
         return OpBroadcast(
             doc=_require_doc(payload), seq=_require_seq(payload), op=decode_op(payload.get("op"))
         )
+    if kind == "presence":
+        raw_peers = payload.get("peers")
+        if not isinstance(raw_peers, list):
+            raise WireError("malformed_frame", "presence.peers must be a list")
+        peers: list[Peer] = []
+        for entry in raw_peers:
+            if not isinstance(entry, dict):
+                raise WireError("malformed_frame", "presence.peers entries must be objects")
+            replica_id = entry.get("replica")
+            if not isinstance(replica_id, str):
+                raise WireError("bad_replica", "presence.peers[].replica must be a string")
+            raw_caret = entry.get("caret")
+            peers.append(
+                Peer(
+                    replica=replica_id,
+                    caret=None if raw_caret is None else decode_op_id(raw_caret, "presence.caret"),
+                )
+            )
+        return PresenceBroadcast(doc=_require_doc(payload), peers=peers)
     if kind == "error":
         code = payload.get("code")
         detail = payload.get("detail", "")
@@ -394,6 +470,34 @@ def encode_welcome(doc: str, replica: str, seq: int, ops: list[tuple[int, Op]]) 
 def encode_op_broadcast(doc: str, seq: int, op: Op) -> str:
     return _dumps(
         {"v": PROTOCOL_VERSION, "t": "op", "doc": doc, "seq": seq, "op": encode_op(op)}
+    )
+
+
+def encode_presence(doc: str, caret: OpId | None) -> str:
+    return _dumps(
+        {
+            "v": PROTOCOL_VERSION,
+            "t": "presence",
+            "doc": doc,
+            "caret": None if caret is None else encode_op_id(caret),
+        }
+    )
+
+
+def encode_presence_broadcast(doc: str, peers: list[Peer]) -> str:
+    return _dumps(
+        {
+            "v": PROTOCOL_VERSION,
+            "t": "presence",
+            "doc": doc,
+            "peers": [
+                {
+                    "replica": peer.replica,
+                    "caret": None if peer.caret is None else encode_op_id(peer.caret),
+                }
+                for peer in peers
+            ],
+        }
     )
 
 

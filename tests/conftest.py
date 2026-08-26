@@ -8,6 +8,16 @@ tests independent while the server is shared.
 from __future__ import annotations
 
 import socket
+import os
+
+# Shorten the presence window for the whole test session, BEFORE the app is
+# imported or the server thread starts.
+#
+# 8 seconds, not 2: it has to stay above the client's 5 second heartbeat, or
+# every participant expires between beats and presence flickers for reasons that
+# have nothing to do with the code under test. The production default is 15.
+os.environ.setdefault("PRESENCE_TTL_SECONDS", "8")
+
 import subprocess
 import threading
 import time

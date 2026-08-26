@@ -214,8 +214,11 @@ class TestClientFrames:
             decode_client_frame(text)
 
     def test_rejects_an_unknown_frame_type(self) -> None:
+        # Deliberately a name no future version will claim. This test used to say
+        # "presence", which was a fine stand-in until task 7 made presence a real
+        # frame type and the assertion quietly stopped testing anything.
         with pytest.raises(WireError, match="unknown_type"):
-            decode_client_frame(frame(t="presence", doc="d"))
+            decode_client_frame(frame(t="no_such_frame_type", doc="d"))
 
     @pytest.mark.parametrize("doc", ["", None, 42])
     def test_rejects_a_missing_or_empty_doc(self, doc: object) -> None:

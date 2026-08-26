@@ -12,6 +12,7 @@ another kind of member to broadcast to, not rewriting this file.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import psycopg
@@ -19,15 +20,18 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import ConfigError, database_url
+from .config import ConfigError, database_url, presence_ttl
 from .hub import Hub, ReplicaTaken
 from .wire import (
     Hello,
+    Peer,
+    Presence,
     SubmitOp,
     WireError,
     decode_client_frame,
     encode_error,
     encode_op_broadcast,
+    encode_presence_broadcast,
     encode_welcome,
 )
 
@@ -147,6 +151,13 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
             )
         )
 
+        # Presence starts the moment the handshake completes, with the caret
+        # unknown until the client says otherwise. Announcing here means a
+        # joining client appears to the room immediately rather than only after
+        # it first moves its cursor.
+        room.note_presence(replica, None, time.monotonic())
+        await _broadcast_presence(room, doc_id)
+
         # ---- steady state ----------------------------------------------
         while True:
             try:
@@ -159,6 +170,20 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
                 await websocket.send_text(
                     encode_error("already_joined", "'hello' may only be sent once")
                 )
+                continue
+            if isinstance(frame, Presence):
+                if frame.doc != doc_id:
+                    await websocket.send_text(
+                        encode_error(
+                            "doc_mismatch",
+                            f"connected to {doc_id!r} but presence names {frame.doc!r}",
+                        )
+                    )
+                    continue
+                # Attributed to THIS connection's replica, never to whatever the
+                # payload might have claimed. Identity comes from the socket.
+                room.note_presence(replica, frame.caret, time.monotonic())
+                await _broadcast_presence(room, doc_id)
                 continue
             if not isinstance(frame, SubmitOp):  # pragma: no cover - exhaustive
                 await websocket.send_text(
@@ -186,6 +211,26 @@ async def document_socket(websocket: WebSocket, doc_id: str) -> None:
     finally:
         if replica is not None:
             room.leave(replica, websocket)
+            # Best effort: the departing socket is already gone, and a failure
+            # here must not mask whatever caused the disconnect.
+            try:
+                await _broadcast_presence(room, doc_id)
+            except Exception:  # pragma: no cover - defensive
+                pass
+
+
+async def _broadcast_presence(room, doc_id: str) -> None:
+    """Tell everyone who is present, as a whole list.
+
+    Called on join, on every caret announcement and on leave. Sending the full
+    set each time is idempotent: a client that misses one broadcast is corrected
+    by the next, where a stream of joins and leaves would leave it permanently
+    wrong. Presence frames are small and rare next to keystrokes, so the extra
+    bytes buy real robustness cheaply.
+    """
+    entries = room.peers(time.monotonic(), ttl=presence_ttl())
+    peers = [Peer(replica=entry.replica, caret=entry.caret) for entry in entries]
+    await room.broadcast(encode_presence_broadcast(doc_id, peers))
 
 
 async def _receive_text(websocket: WebSocket) -> str:

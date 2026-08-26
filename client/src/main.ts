@@ -7,6 +7,7 @@
 
 import { Editor } from "./editor.js";
 import type { ConnectionState } from "./editor.js";
+import type { Peer } from "./wire.js";
 
 const DEFAULT_DOC = "demo";
 
@@ -72,6 +73,35 @@ function main(): void {
     docLabel.textContent = doc;
   }
 
+  const peersEl = document.getElementById("peers");
+
+  /**
+   * Render who else is here.
+   *
+   * Shows a short prefix of each replica id rather than the whole thing: it is a
+   * uuid, and a wall of them tells a reader nothing. The prefix is enough to see
+   * that two people are distinct and that one of them left.
+   */
+  const renderPeers = (peers: readonly Peer[]): void => {
+    if (peersEl === null) {
+      return;
+    }
+    peersEl.dataset["count"] = String(peers.length);
+    if (peers.length === 0) {
+      peersEl.textContent = "only you";
+      return;
+    }
+    // Each peer is shown with WHERE their caret is, resolved against this
+    // replica. The wire carries an identifier, not an offset, so the same
+    // character can sit at a different index for two people; resolving locally
+    // is what makes "at 12" mean the same place on both screens.
+    const names = peers.map((peer) => {
+      const at = editor.indexOfCaret(peer.caret);
+      return `${peer.replica.slice(0, 8)} at ${at}`;
+    });
+    peersEl.textContent = `${peers.length} other${peers.length === 1 ? "" : "s"}: ${names.join(", ")}`;
+  };
+
   const editor = new Editor({
     textarea,
     doc,
@@ -83,8 +113,10 @@ function main(): void {
       status.dataset["state"] = state;
       status.textContent = state === "live" ? `live · ${detail}` : `${state} · ${detail}`;
     },
+    onPeers: renderPeers,
   });
 
+  renderPeers([]);
   editor.connect();
   window.addEventListener("beforeunload", () => editor.close());
 }

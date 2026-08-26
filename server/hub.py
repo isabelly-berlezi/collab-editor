@@ -31,9 +31,25 @@ import asyncio
 from dataclasses import dataclass
 from typing import Protocol
 
+from .config import DEFAULT_PRESENCE_TTL_SECONDS
 from .crdt import RGA, Delete, Insert, Op, OpId
 
-__all__ = ["Session", "LoggedOp", "Document", "Room", "Hub", "ReplicaTaken"]
+__all__ = [
+    "Session",
+    "LoggedOp",
+    "Document",
+    "Room",
+    "Hub",
+    "ReplicaTaken",
+    "PresenceEntry",
+    "PRESENCE_TTL_SECONDS",
+]
+
+
+# How long a presence entry survives without being refreshed. Generous relative
+# to the client's heartbeat so an ordinary scheduling hiccup does not make a
+# participant flicker out of the list and back in.
+PRESENCE_TTL_SECONDS = DEFAULT_PRESENCE_TTL_SECONDS
 
 
 class Session(Protocol):
@@ -51,6 +67,26 @@ class ReplicaTaken(Exception):
     for different characters, at which point the second one is discarded as a
     duplicate and a keystroke disappears with no error anywhere.
     """
+
+
+@dataclass(frozen=True, slots=True)
+class PresenceEntry:
+    """Where one participant's caret is, and when they last said so.
+
+    EPHEMERAL, and that word is doing real work. This never enters the operation
+    log, is never replayed to a joining client as history, and is not part of the
+    document. Document state is durable and totally ordered; presence is a
+    perishable hint about a person. Conflating the two is how editors end up
+    replaying a stranger's cursor position from six months ago.
+
+    `seen` is a monotonic timestamp, never a wall clock, because the only
+    question ever asked of it is "how long ago", and a wall clock can move
+    backwards under an NTP correction and resurrect an expired participant.
+    """
+
+    replica: str
+    caret: OpId | None
+    seen: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +176,12 @@ class Room:
     def __init__(self, doc_id: str) -> None:
         self.doc = Document(doc_id)
         self._members: dict[str, Session] = {}
+        # Deliberately NOT on Document. Presence has a different lifecycle from
+        # document state and must not be reachable from anything that persists,
+        # snapshots or replays. Task 9 moves the log to Postgres; this map stays
+        # in memory and is correct to lose on restart, because a restart drops
+        # every connection anyway and the survivors re-announce.
+        self._presence: dict[str, PresenceEntry] = {}
 
     @property
     def members(self) -> frozenset[str]:
@@ -149,6 +191,36 @@ class Room:
         if replica in self._members:
             raise ReplicaTaken(replica)
         self._members[replica] = session
+
+    def note_presence(self, replica: str, caret: OpId | None, now: float) -> None:
+        """Record where a participant's caret is, and that they are still alive.
+
+        Doubles as the heartbeat: a client that keeps announcing a caret keeps
+        itself present, so there is no second liveness mechanism to keep in sync
+        with this one.
+        """
+        self._presence[replica] = PresenceEntry(replica=replica, caret=caret, seen=now)
+
+    def drop_presence(self, replica: str) -> None:
+        """Forget a participant immediately, on a clean disconnect."""
+        self._presence.pop(replica, None)
+
+    def peers(self, now: float, ttl: float = PRESENCE_TTL_SECONDS) -> list[PresenceEntry]:
+        """Everyone still present, expiring anyone who has gone quiet.
+
+        The sweep happens HERE, on read, rather than on a timer. A background
+        task per room would have to be created, cancelled and awaited in step
+        with the room's lifetime, and getting that wrong leaks a task per
+        document forever. Reading is the only moment the answer matters, so an
+        entry that expired in an idle room is simply never observed as present.
+
+        Returns a stable, sorted list so a broadcast is deterministic and two
+        clients cannot disagree about ordering.
+        """
+        expired = [r for r, entry in self._presence.items() if now - entry.seen > ttl]
+        for replica in expired:
+            del self._presence[replica]
+        return sorted(self._presence.values(), key=lambda entry: entry.replica)
 
     def leave(self, replica: str, session: Session) -> None:
         """Remove a connection, but only if it is still the one registered.
@@ -160,6 +232,10 @@ class Room:
         """
         if self._members.get(replica) is session:
             del self._members[replica]
+            # Only when this connection was the live one. A reconnect that
+            # already re-registered must keep its presence, for the same reason
+            # the membership delete is guarded.
+            self.drop_presence(replica)
 
     async def broadcast(self, text: str) -> None:
         """Deliver to every member, including whoever sent it.
