@@ -14,13 +14,32 @@ looks like the limiter misbehaving.
 
 from __future__ import annotations
 
+import os
+
 __all__ = ["TokenBucket", "OPS_PER_SECOND", "OPS_BURST"]
+
+
+def _from_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 # A fast typist produces well under 20 operations a second. A paste is a burst,
 # not a rate, which is what the bucket depth is for.
-OPS_PER_SECOND = 100.0
-OPS_BURST = 600.0
+#
+# Configurable so the benchmark can measure the system's CAPACITY rather than
+# this policy. The two are different numbers and conflating them would report
+# the limiter's setting as though it were a property of the server. The default
+# is the policy; raising it is a deliberate act, and the benchmark says so in
+# its output.
+OPS_PER_SECOND = _from_env("OPS_PER_SECOND", 100.0)
+OPS_BURST = _from_env("OPS_BURST", 600.0)
 
 
 class TokenBucket:
