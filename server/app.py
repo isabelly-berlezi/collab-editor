@@ -16,7 +16,6 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import psycopg
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -115,36 +114,75 @@ CLOSE_POLICY_VIOLATION = 1008
 CLOSE_UNAUTHORISED = 1008
 
 
+# The public 503 body. Fixed text, never the driver's message: psycopg names the
+# host, the port and the socket path it tried, and this endpoint is reachable by
+# anyone. A health check tells a stranger WHETHER the node is serving; it does
+# not tell them where its database lives.
+DEGRADED_DETAIL = "the configured database did not answer"
+
+
+def _health_payload(store: Store | None) -> tuple[int, dict[str, object]]:
+    """The health report for a node backed by `store`, as (status, body).
+
+    Split out from the route so both modes are testable without standing up a
+    server in each, and because the mode decision is the whole of the logic --
+    the HTTP wrapper is the uninteresting part.
+
+    The mode is read from the store this process is ACTUALLY serving with, not
+    from the environment at request time. The two can disagree: the store is
+    built once at import, so an environment edited afterwards would have this
+    endpoint describe a node that does not exist.
+    """
+    if store is None:
+        # Serving without a database. A supported mode, not a fault: this is
+        # what `_build_store` documents and what the public demo runs in. The
+        # old code raised ConfigError here and answered 503 "misconfigured",
+        # which told every reader and every uptime check that a perfectly
+        # working node was broken.
+        return 200, {
+            "status": "ok",
+            "mode": "ephemeral",
+            "database": False,
+            "version": app.version,
+        }
+
+    if store.ping():
+        return 200, {
+            "status": "ok",
+            "mode": "durable",
+            "database": True,
+            "version": app.version,
+        }
+
+    # Configured with a database that did not answer. This is the only failure
+    # a 503 should report: the node promised durability it cannot currently
+    # deliver, which is a genuine fault rather than a chosen mode.
+    return 503, {
+        "status": "degraded",
+        "mode": "durable",
+        "database": False,
+        "detail": DEGRADED_DETAIL,
+    }
+
+
 @app.get("/health")
 def health() -> JSONResponse:
-    """Liveness + dependency check.
+    """Liveness, plus a real round-trip to the database when there is one.
 
-    Returns 200 only when Postgres actually answers a query. A health endpoint
-    that reports "ok" without touching its dependencies tells you nothing, so
-    this one runs a real round-trip and reports the failure verbatim when it
-    cannot.
+    There are two ways to get this endpoint wrong, and this one has now been
+    both.
+
+    It can report "ok" without touching its dependencies, which tells you
+    nothing. So a configured database is genuinely queried, never assumed.
+
+    Or it can report a fault for a dependency the deployment deliberately does
+    not have. An absent DATABASE_URL is a SUPPORTED mode -- `_build_store`'s own
+    docstring says so, and the public demo runs in exactly it -- so the answer is
+    200 naming the mode, not a 503 handing a public reader instructions for
+    setting up a database it was never meant to have.
     """
-    try:
-        with psycopg.connect(database_url(), connect_timeout=3) as conn:
-            with conn.cursor() as cur:
-                cur.execute("select 1")
-                row = cur.fetchone()
-        db_ok = row == (1,)
-    except ConfigError as exc:
-        return JSONResponse(
-            status_code=503,
-            content={"status": "misconfigured", "database": False, "detail": str(exc)},
-        )
-    except psycopg.Error as exc:
-        return JSONResponse(
-            status_code=503,
-            content={"status": "degraded", "database": False, "detail": str(exc)},
-        )
-
-    return JSONResponse(
-        status_code=200,
-        content={"status": "ok", "database": db_ok, "version": app.version},
-    )
+    status, body = _health_payload(STORE)
+    return JSONResponse(status_code=status, content=body)
 
 
 @app.websocket("/ws/{doc_id}")

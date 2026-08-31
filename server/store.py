@@ -126,6 +126,27 @@ class Store:
             self._conn.close()
         self._conn = None
 
+    def ping(self) -> bool:
+        """Round-trip a trivial query. True when the database actually answered.
+
+        Deliberately goes through `_connection()` rather than opening a fresh
+        socket, so what it checks is the connection the rest of the app is
+        using. A probe that dials a brand new connection can report healthy
+        while every real query fails on a cached socket that has gone away.
+
+        Drops that cached connection on failure, so the next call reconnects.
+        Without it a single blip latches the node into a permanent False, and a
+        health check that can never recover is worse than none: it turns a
+        transient outage into a manual restart.
+        """
+        try:
+            with self._connection().cursor() as cur:
+                cur.execute("select 1")
+                return cur.fetchone() == (1,)
+        except psycopg.Error:
+            self.close()
+            return False
+
     def migrate(self) -> None:
         """Create the tables if they are not there. Safe to run every start."""
         with self._connection().cursor() as cur:

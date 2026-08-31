@@ -37,16 +37,21 @@ services:
     dockerContext: .
 
     # ---------------------------------------------------------------------
-    # MUST NOT be /health.
+    # Stays "/", and the reason has CHANGED.
     #
-    # Render treats a health check as passing only on a 2xx or 3xx within five
-    # seconds. This app's /health opens a Postgres connection, and no
-    # DATABASE_URL is set here on purpose, so it answers 503 "misconfigured"
-    # by design. Pointing the check at it would fail every single deploy for a
-    # reason that has nothing to do with whether the editor works.
+    # It used to be that /health could not be used at all: it opened a Postgres
+    # connection, no DATABASE_URL is set here on purpose, and it answered 503
+    # "misconfigured" by design, so pointing Render at it would have failed
+    # every deploy for a reason unrelated to whether the editor works. That is
+    # fixed -- /health now answers 200 "ephemeral" in this configuration and
+    # WOULD pass.
     #
-    # "/" serves the editor's index.html from the static mount, which is
-    # exactly the thing that has to be up for the demo to mean anything.
+    # "/" is kept anyway, because it is the stronger gate. Serving no database
+    # by choice means /health checks no dependency in this mode, so its 200
+    # proves only that the process answers HTTP. "/" serves the editor's
+    # index.html from the static mount -- the thing that has to be up for the
+    # demo to mean anything at all. Point a platform gate at something whose
+    # success means the service is USABLE.
     # ---------------------------------------------------------------------
     healthCheckPath: /
 

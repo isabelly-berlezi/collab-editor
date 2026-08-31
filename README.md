@@ -254,14 +254,29 @@ Open <http://localhost:8000>, then open it again **in a second browser profile**
 and type in both.
 
 ```bash
-uv run pytest -q       # 210 tests
+uv run pytest -q       # 219 tests
 ./bench.sh             # regenerates BENCHMARK.md
 ```
 
-`/health` returns 200 only when Postgres actually answers a query, and 503 with
-the underlying error otherwise. Deliberately: a health endpoint that reports "ok"
-without touching its dependencies tells you nothing. In the in-memory mode it
-therefore reports 503 by design, while the editor works perfectly.
+`/health` reports the mode the node is **actually serving in**:
+
+| Configuration | Response |
+|---|---|
+| No `DATABASE_URL` | `200 {"status":"ok","mode":"ephemeral","database":false}` |
+| Database configured and answering | `200 {"status":"ok","mode":"durable","database":true}` |
+| Database configured and **not** answering | `503 {"status":"degraded","mode":"durable","database":false}` |
+
+A configured database is genuinely queried, never assumed, because a health
+endpoint that reports "ok" without touching its dependencies tells you nothing.
+But the converse mistake is just as easy, and this endpoint made it: an absent
+`DATABASE_URL` is a *supported mode*, not a fault, so reporting 503
+`misconfigured` for it told every reader and every uptime check that a perfectly
+working node was broken. Running without a database is a choice; a database that
+was promised and cannot be reached is the only genuine failure.
+
+The 503 body carries fixed text rather than the driver's message. This endpoint
+is public, and psycopg names the host, the port and the socket path it tried.
+It reports *whether* the node is serving, not *where* its database lives.
 
 ---
 

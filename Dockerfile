@@ -57,11 +57,13 @@ COPY --from=client-build /build/dist ./client/dist
 # host assigns; 8080 is just the local default.
 EXPOSE 8080
 
-# No DATABASE_URL is set, deliberately. Only /health touches Postgres; the
-# editor is entirely in memory, so the demo works while /health reports
-# "misconfigured". Persistence is task 9 of 260818-collab-editor and is not
-# built yet, so provisioning a database here would buy a green health check
-# and nothing else.
+# No DATABASE_URL is set, deliberately. The editor runs entirely in memory and a
+# document lives as long as the process does, which is honest for a demo. Free
+# Postgres on this host expires in about a month, so provisioning one would buy
+# durability that quietly disappears -- worse than never claiming it.
+#
+# /health knows about this mode and answers 200 "ephemeral" for it. It used to
+# answer 503 "misconfigured", which reported a working node as broken.
 #
 # Shell form, because $PORT has to be expanded at container start: Render
 # assigns the port and requires the process to bind it. `exec` keeps uvicorn as
